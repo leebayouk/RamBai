@@ -54,7 +54,7 @@ HRESULT connect_root_folder(ComPtr<ITaskService>& service, ComPtr<ITaskFolder>& 
         return hr;
     }
 
-    UniqueBstr root_path(L"\");
+    UniqueBstr root_path(L"\\");
     if (!root_path) {
         return E_OUTOFMEMORY;
     }

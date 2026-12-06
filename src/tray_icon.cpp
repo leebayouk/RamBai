@@ -12,7 +12,7 @@ namespace rambai {
 
 using Microsoft::WRL::ComPtr;
 
-HICON TrayIcon::render_percent_icon(uint32_t percent) const {
+HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshold) const {
     const int size = GetSystemMetrics(SM_CXSMICON);
     const int dim = (size >= 16 && size <= 64) ? size : 16;
 
@@ -76,12 +76,15 @@ HICON TrayIcon::render_percent_icon(uint32_t percent) const {
             rt->BeginDraw();
             rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
+            const uint32_t crit = std::clamp<uint32_t>(critical_threshold, 50, 99);
+            const uint32_t warn = (crit > 15) ? (crit - 15) : 35;
+
             D2D1_COLOR_F top_col = D2D1::ColorF(28.0f / 255.0f, 162.0f / 255.0f, 104.0f / 255.0f, 1.0f);
             D2D1_COLOR_F bot_col = D2D1::ColorF(18.0f / 255.0f, 114.0f / 255.0f, 74.0f / 255.0f, 1.0f);
-            if (percent >= 85) {
+            if (percent >= crit) {
                 top_col = D2D1::ColorF(228.0f / 255.0f, 68.0f / 255.0f, 72.0f / 255.0f, 1.0f);
                 bot_col = D2D1::ColorF(170.0f / 255.0f, 38.0f / 255.0f, 44.0f / 255.0f, 1.0f);
-            } else if (percent >= 70) {
+            } else if (percent >= warn) {
                 top_col = D2D1::ColorF(228.0f / 255.0f, 158.0f / 255.0f, 36.0f / 255.0f, 1.0f);
                 bot_col = D2D1::ColorF(176.0f / 255.0f, 112.0f / 255.0f, 18.0f / 255.0f, 1.0f);
             }
@@ -173,6 +176,7 @@ bool TrayIcon::create(
     ID2D1Factory* d2d_factory,
     IDWriteFactory* dwrite_factory,
     uint32_t initial_percent,
+    uint32_t critical_threshold,
     const std::wstring& tooltip
 ) {
     destroy();
@@ -186,13 +190,14 @@ bool TrayIcon::create(
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kMsgTrayIcon;
 
-    current_icon_.reset(render_percent_icon(initial_percent));
+    current_icon_.reset(render_percent_icon(initial_percent, critical_threshold));
     nid_.hIcon = current_icon_.get();
     wcsncpy_s(nid_.szTip, tooltip.c_str(), _TRUNCATE);
 
     added_ = (Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE);
     if (added_) {
         last_percent_ = initial_percent;
+        last_threshold_ = critical_threshold;
     }
     return added_;
 }
@@ -204,9 +209,10 @@ void TrayIcon::destroy() noexcept {
     }
     current_icon_.reset();
     last_percent_ = 999;
+    last_threshold_ = 85;
 }
 
-void TrayIcon::update(uint32_t percent, const std::wstring& tooltip) {
+void TrayIcon::update(uint32_t percent, uint32_t critical_threshold, const std::wstring& tooltip) {
     if (!added_) {
         return;
     }
@@ -214,11 +220,12 @@ void TrayIcon::update(uint32_t percent, const std::wstring& tooltip) {
     nid_.uFlags = NIF_TIP;
     wcsncpy_s(nid_.szTip, tooltip.c_str(), _TRUNCATE);
 
-    if (percent != last_percent_) {
-        current_icon_.reset(render_percent_icon(percent));
+    if (percent != last_percent_ || critical_threshold != last_threshold_) {
+        current_icon_.reset(render_percent_icon(percent, critical_threshold));
         nid_.hIcon = current_icon_.get();
         nid_.uFlags |= NIF_ICON;
         last_percent_ = percent;
+        last_threshold_ = critical_threshold;
     }
 
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
@@ -228,7 +235,7 @@ void TrayIcon::refresh_icon() {
     if (!added_ || last_percent_ > 100) {
         return;
     }
-    current_icon_.reset(render_percent_icon(last_percent_));
+    current_icon_.reset(render_percent_icon(last_percent_, last_threshold_));
     nid_.hIcon = current_icon_.get();
     nid_.uFlags = NIF_ICON;
     Shell_NotifyIconW(NIM_MODIFY, &nid_);

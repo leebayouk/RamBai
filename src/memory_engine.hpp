@@ -41,6 +41,7 @@ struct CleanOptions {
     bool low_priority_standby_only = false;
     bool combine_pages = true;
     bool registry_cache = true;
+    bool auto_protect_foreground = true;
     std::vector<std::wstring> excluded_processes;
 };
 
@@ -82,6 +83,7 @@ public:
     static CleanOptions safe_preset(bool low_priority_standby_only = false) noexcept;
     static CleanOptions standby_only_preset(bool low_priority_standby_only = false) noexcept;
     static bool is_fullscreen_app_active() noexcept;
+    static std::wstring query_foreground_process_name();
     static std::wstring to_lower_copy(std::wstring_view text);
     static std::wstring format_bytes(uint64_t bytes);
     static std::wstring format_signed_mb(int64_t delta_bytes);

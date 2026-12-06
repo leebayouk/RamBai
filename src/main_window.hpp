@@ -73,6 +73,8 @@ private:
         ChkRunAtStartup,
         ChkStartMinimized,
         ChkLowPrioStandby,
+        ChkAutoProtectForeground,
+        ChkMinimizeOnClose,
         ChkSyncAccent,
         ChkAutoCheckUpdates,
         BtnHotkeyCapture,
@@ -122,6 +124,7 @@ private:
     void refresh_telemetry();
     void refresh_top_processes();
     void evaluate_auto_clean();
+    [[nodiscard]] std::wstring make_tray_tooltip() const;
     [[nodiscard]] CleanOptions make_safe_options() const noexcept;
     void execute_clean(const CleanOptions& opts, const wchar_t* tag);
     void handle_trim_process(size_t index);

@@ -134,6 +134,8 @@ AppConfig load_config(const std::wstring& path) {
         read_bool(path, L"Clean", L"LowPriorityStandbyOnly", false);
     cfg.deep_clean.combine_pages = read_bool(path, L"Clean", L"CombinePages", true);
     cfg.deep_clean.registry_cache = read_bool(path, L"Clean", L"RegistryCache", true);
+    cfg.deep_clean.auto_protect_foreground =
+        read_bool(path, L"Clean", L"AutoProtectForeground", true);
     cfg.deep_clean.excluded_processes =
         parse_csv_list(read_str(path, L"Clean", L"ExcludedProcesses", L"", 4096));
 
@@ -147,6 +149,7 @@ AppConfig load_config(const std::wstring& path) {
     cfg.auto_cooldown_seconds = read_u32(path, L"Auto", L"CooldownSeconds", 120, 15, 3600);
 
     cfg.start_minimized = read_bool(path, L"General", L"StartMinimized", false);
+    cfg.minimize_on_close = read_bool(path, L"General", L"MinimizeOnClose", true);
     cfg.sync_windows_accent = read_bool(path, L"General", L"SyncWindowsAccent", false);
     cfg.hotkey_modifiers =
         read_u32(path, L"General", L"HotkeyModifiers", MOD_CONTROL | MOD_ALT, 0, 15);
@@ -176,6 +179,12 @@ void save_config(const std::wstring& path, const AppConfig& cfg) {
     );
     write_u32(path, L"Clean", L"CombinePages", cfg.deep_clean.combine_pages ? 1 : 0);
     write_u32(path, L"Clean", L"RegistryCache", cfg.deep_clean.registry_cache ? 1 : 0);
+    write_u32(
+        path,
+        L"Clean",
+        L"AutoProtectForeground",
+        cfg.deep_clean.auto_protect_foreground ? 1 : 0
+    );
     const std::wstring excluded_csv = join_csv_list(cfg.deep_clean.excluded_processes);
     WritePrivateProfileStringW(L"Clean", L"ExcludedProcesses", excluded_csv.c_str(), path.c_str());
 
@@ -188,6 +197,7 @@ void save_config(const std::wstring& path, const AppConfig& cfg) {
     write_u32(path, L"Auto", L"CooldownSeconds", cfg.auto_cooldown_seconds);
 
     write_u32(path, L"General", L"StartMinimized", cfg.start_minimized ? 1 : 0);
+    write_u32(path, L"General", L"MinimizeOnClose", cfg.minimize_on_close ? 1 : 0);
     write_u32(path, L"General", L"SyncWindowsAccent", cfg.sync_windows_accent ? 1 : 0);
     write_u32(path, L"General", L"HotkeyModifiers", cfg.hotkey_modifiers);
     write_u32(path, L"General", L"HotkeyVK", cfg.hotkey_vk);

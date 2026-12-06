@@ -88,7 +88,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         force_minimized = true;
     }
 
-    HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\RamBai_SingleInstance_Mutex");
+    HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
     if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
             ShowWindow(existing, SW_SHOW);

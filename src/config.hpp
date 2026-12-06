@@ -18,6 +18,7 @@ struct AppConfig {
     uint32_t auto_free_mb_floor = 1024;
     uint32_t auto_cooldown_seconds = 120;
     bool start_minimized = false;
+    bool minimize_on_close = true;
     bool sync_windows_accent = false;
     uint32_t hotkey_modifiers = MOD_CONTROL | MOD_ALT;
     uint32_t hotkey_vk = 'R';

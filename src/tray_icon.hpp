@@ -33,10 +33,11 @@ public:
         ID2D1Factory* d2d_factory,
         IDWriteFactory* dwrite_factory,
         uint32_t initial_percent,
+        uint32_t critical_threshold,
         const std::wstring& tooltip
     );
     void destroy() noexcept;
-    void update(uint32_t percent, const std::wstring& tooltip);
+    void update(uint32_t percent, uint32_t critical_threshold, const std::wstring& tooltip);
     void refresh_icon();
     void show_context_menu(
         HWND owner,
@@ -47,13 +48,14 @@ public:
     ) const;
 
 private:
-    HICON render_percent_icon(uint32_t percent) const;
+    HICON render_percent_icon(uint32_t percent, uint32_t critical_threshold) const;
 
     ID2D1Factory* d2d_factory_ = nullptr;
     IDWriteFactory* dwrite_factory_ = nullptr;
     NOTIFYICONDATAW nid_{};
     gdi::UniqueIcon current_icon_{};
     uint32_t last_percent_ = 999;
+    uint32_t last_threshold_ = 85;
     bool added_ = false;
 };
 

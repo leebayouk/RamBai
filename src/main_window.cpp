@@ -658,7 +658,7 @@ void MainWindow::rebuild_layout() {
     items_.push_back({
         ControlId::BtnClose,
         {w - pad - ctrl_w, ctrl_y, w - pad, ctrl_y + ctrl_h},
-        L"Hide to System Tray",
+        config_.minimize_on_close ? L"Hide to System Tray" : L"Exit RamBai",
         ItemKind::WindowControl,
         false,
         true,
@@ -698,8 +698,8 @@ void MainWindow::rebuild_layout() {
         const int step_w = sx(26);
         const int step_h = sx(22);
         const int val_w = sx(74);
-        const int row_y0 = sx(98);
-        const int row_step = sx(30);
+        const int row_y0 = sx(92);
+        const int row_step = sx(27);
 
         const ControlId minus_ids[4] = {
             ControlId::BtnStepRamMinus,
@@ -736,12 +736,12 @@ void MainWindow::rebuild_layout() {
             });
         }
 
-        // Card 2: System, Startup & Shortcut toggles (2x3 grid + hotkey button).
+        // Card 2: System, Startup & Shortcut toggles (2x4 grid + hotkey button).
         const int col_gap = sx(14);
         const int col_w = (card_in_w - col_gap) / 2;
-        const int tog_y0 = sx(264);
-        const int tog_h = sx(24);
-        const int tog_step = sx(27);
+        const int tog_y0 = sx(242);
+        const int tog_h = sx(22);
+        const int tog_step = sx(26);
 
         auto add_tog = [&](ControlId id, int col, int row, const wchar_t* label, bool checked) {
             const int x = card_in_x + col * (col_w + col_gap);
@@ -753,10 +753,12 @@ void MainWindow::rebuild_layout() {
         add_tog(ControlId::ChkStartMinimized, 1, 0, L"Start Minimized to Tray", config_.start_minimized);
         add_tog(ControlId::ChkAutoSafeOnly, 0, 1, L"Auto-Clean Safe Mode Only", config_.auto_clean_safe_only);
         add_tog(ControlId::ChkLowPrioStandby, 1, 1, L"Low-Priority Standby Only", config_.deep_clean.low_priority_standby_only);
-        add_tog(ControlId::ChkSyncAccent, 0, 2, L"Sync Windows Accent", config_.sync_windows_accent);
-        add_tog(ControlId::ChkAutoCheckUpdates, 1, 2, L"Check Updates on Launch", config_.auto_check_updates);
+        add_tog(ControlId::ChkAutoProtectForeground, 0, 2, L"Auto-Protect Foreground App", config_.deep_clean.auto_protect_foreground);
+        add_tog(ControlId::ChkMinimizeOnClose, 1, 2, L"Minimize to Tray on Close", config_.minimize_on_close);
+        add_tog(ControlId::ChkSyncAccent, 0, 3, L"Sync Windows Accent", config_.sync_windows_accent);
+        add_tog(ControlId::ChkAutoCheckUpdates, 1, 3, L"Check Updates on Launch", config_.auto_check_updates);
 
-        const int hk_y = sx(350);
+        const int hk_y = sx(352);
         const std::wstring hk_label = capturing_hotkey_
             ? L"Press Key Combination..."
             : format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk);
@@ -999,6 +1001,17 @@ void MainWindow::refresh_top_processes() {
     top_processes_ = engine_.query_top_processes(kMaxTopProcesses);
 }
 
+std::wstring MainWindow::make_tray_tooltip() const {
+    return std::format(
+        L"{} | Load {}% | Active {} | Standby {} | Free {}",
+        kAppName,
+        snap_.memory_load_percent,
+        MemoryEngine::format_bytes(snap_.active_bytes),
+        MemoryEngine::format_bytes(snap_.standby_bytes),
+        MemoryEngine::format_bytes(snap_.free_zero_bytes)
+    );
+}
+
 void MainWindow::refresh_telemetry() {
     snap_ = engine_.query_snapshot();
 
@@ -1007,14 +1020,7 @@ void MainWindow::refresh_telemetry() {
     }
     load_history_.push_back(snap_.memory_load_percent);
 
-    const std::wstring tip = std::format(
-        L"{} | Memory {}% | Standby {} | Free {}",
-        kAppName,
-        snap_.memory_load_percent,
-        MemoryEngine::format_bytes(snap_.standby_bytes),
-        MemoryEngine::format_bytes(snap_.free_zero_bytes)
-    );
-    tray_.update(snap_.memory_load_percent, tip);
+    tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
 
     evaluate_auto_clean();
 
@@ -1335,8 +1341,12 @@ void MainWindow::handle_click(ControlId id) {
             ShowWindow(hwnd_, SW_MINIMIZE);
             break;
         case ControlId::BtnClose:
-            ShowWindow(hwnd_, SW_HIDE);
-            trim_self_working_set();
+            if (config_.minimize_on_close) {
+                ShowWindow(hwnd_, SW_HIDE);
+                trim_self_working_set();
+            } else {
+                DestroyWindow(hwnd_);
+            }
             break;
         case ControlId::BtnSafeClean:
             execute_clean(make_safe_options(), L"Safe Clean");
@@ -1397,11 +1407,13 @@ void MainWindow::handle_click(ControlId id) {
         case ControlId::BtnStepRamMinus:
             config_.auto_ram_percent_threshold =
                 std::max<uint32_t>(50, config_.auto_ram_percent_threshold - 5);
+            tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
             config_dirty = true;
             break;
         case ControlId::BtnStepRamPlus:
             config_.auto_ram_percent_threshold =
                 std::min<uint32_t>(95, config_.auto_ram_percent_threshold + 5);
+            tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
             config_dirty = true;
             break;
         case ControlId::BtnStepStandbyMinus:
@@ -1461,6 +1473,14 @@ void MainWindow::handle_click(ControlId id) {
             break;
         case ControlId::ChkLowPrioStandby:
             config_.deep_clean.low_priority_standby_only = !config_.deep_clean.low_priority_standby_only;
+            config_dirty = true;
+            break;
+        case ControlId::ChkAutoProtectForeground:
+            config_.deep_clean.auto_protect_foreground = !config_.deep_clean.auto_protect_foreground;
+            config_dirty = true;
+            break;
+        case ControlId::ChkMinimizeOnClose:
+            config_.minimize_on_close = !config_.minimize_on_close;
             config_dirty = true;
             break;
         case ControlId::ChkSyncAccent:
@@ -1907,10 +1927,13 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ring_cx, ring_cy), ring_r, ring_r), track_brush.Get(), ring_thick);
     }
 
+    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
+    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
+
     D2D1_COLOR_F ring_col = col_active;
-    if (snap_.memory_load_percent >= 85) {
+    if (snap_.memory_load_percent >= crit_thresh) {
         ring_col = rgba(232, 78, 84, 1.0f);
-    } else if (snap_.memory_load_percent >= 70) {
+    } else if (snap_.memory_load_percent >= warn_thresh) {
         ring_col = col_warn;
     }
     draw_gauge_arc(
@@ -2239,7 +2262,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     const float in_r = rf(w - pad - sx(16));
 
     // Card 1: Smart Auto-Clean Thresholds.
-    const D2D1_RECT_F thresh_card = D2D1::RectF(rf(pad), rf(sx(68)), rf(w - pad), rf(sx(224)));
+    const D2D1_RECT_F thresh_card = D2D1::RectF(rf(pad), rf(sx(66)), rf(w - pad), rf(sx(206)));
     fill_rounded_box(rt, thresh_card, card_r, col_card, col_card_border);
     draw_dwrite_text(
         rt,
@@ -2248,7 +2271,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
         L"SMART AUTO-CLEAN THRESHOLDS",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(in_l, thresh_card.top + rf(sx(10)), in_r, thresh_card.top + rf(sx(26))),
+        D2D1::RectF(in_l, thresh_card.top + rf(sx(8)), in_r, thresh_card.top + rf(sx(24))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2270,8 +2293,8 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     const float val_w = rf(sx(74));
     const float val_r = in_r - step_w;
     const float val_l = val_r - val_w;
-    const int row_y0 = sx(98);
-    const int row_step = sx(30);
+    const int row_y0 = sx(92);
+    const int row_step = sx(27);
 
     for (int i = 0; i < 4; ++i) {
         const float y0 = rf(row_y0 + i * row_step);
@@ -2301,7 +2324,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     }
 
     // Card 2: Startup, Behavior & Global Shortcut.
-    const D2D1_RECT_F gen_card = D2D1::RectF(rf(pad), rf(sx(234)), rf(w - pad), rf(sx(386)));
+    const D2D1_RECT_F gen_card = D2D1::RectF(rf(pad), rf(sx(214)), rf(w - pad), rf(sx(388)));
     fill_rounded_box(rt, gen_card, card_r, col_card, col_card_border);
     draw_dwrite_text(
         rt,
@@ -2310,7 +2333,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
         L"STARTUP, BEHAVIOR AND GLOBAL SHORTCUT",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(in_l, gen_card.top + rf(sx(10)), in_r, gen_card.top + rf(sx(26))),
+        D2D1::RectF(in_l, gen_card.top + rf(sx(8)), in_r, gen_card.top + rf(sx(24))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2322,7 +2345,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
         L"Global Safe-Clean Shortcut",
         pt_px(9.2f),
         DWRITE_FONT_WEIGHT_NORMAL,
-        D2D1::RectF(in_l, rf(sx(350)), in_r - rf(sx(218)), rf(sx(376))),
+        D2D1::RectF(in_l, rf(sx(352)), in_r - rf(sx(218)), rf(sx(378))),
         col_text,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2482,12 +2505,9 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
     );
 
     const std::wstring how_body =
-        L"• Live Kernel Telemetry: Reads Windows memory page lists and system file cache directly from ntdll.dll every second with a 60-second load sparkline.
-"
-        L"• Safe Clean: Purges the Standby Page List and combines duplicate physical memory pages without evicting active application working sets.
-"
-        L"• Deep Clean and Process Whitelist: Empties working sets while skipping protected executables, flushes modified pages, trims system caches, and clears standby memory.
-"
+        L"• Live Kernel Telemetry: Reads Windows memory page lists and system file cache directly from ntdll.dll every second with a 60-second load sparkline.\n"
+        L"• Safe Clean: Purges the Standby Page List and combines duplicate physical memory pages without evicting active application working sets.\n"
+        L"• Deep Clean and Process Protection: Empties working sets while skipping whitelisted executables and the active foreground application, flushes modified pages, trims system caches, and clears standby memory.\n"
         L"• Smart Auto-Clean and Elevated Startup: Monitors memory pressure automatically, pauses in fullscreen games, and supports UAC-free Task Scheduler logon startup.";
 
     draw_dwrite_text(
@@ -2521,10 +2541,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
     );
 
     const std::wstring tech_body =
-        L"• Core: Native C++20 and Win32 Application Programming Interface with zero external user interface frameworks.
-"
-        L"• Graphics: Direct2D vector rendering, DirectWrite typography, live Windows accent synchronization, and native Windows 11 Dark Mica backdrop.
-"
+        L"• Core: Native C++20 and Win32 Application Programming Interface with zero external user interface frameworks.\n"
+        L"• Graphics: Direct2D vector rendering, DirectWrite typography, live Windows accent synchronization, and native Windows 11 Dark Mica backdrop.\n"
         L"• System and Automation: Windows NT Kernel Memory APIs, Task Scheduler 2.0 COM API, WinHTTP, and SHA-256 verification via Windows Cryptography.";
 
     draw_dwrite_text(
@@ -2561,7 +2579,14 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == msg_taskbar_created_ && msg_taskbar_created_ != 0) {
-        tray_.create(hwnd_, d2d_factory_.Get(), dwrite_factory_.Get(), snap_.memory_load_percent, kAppName);
+        tray_.create(
+            hwnd_,
+            d2d_factory_.Get(),
+            dwrite_factory_.Get(),
+            snap_.memory_load_percent,
+            config_.auto_ram_percent_threshold,
+            make_tray_tooltip()
+        );
         return 0;
     }
 
@@ -2581,7 +2606,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             apply_dark_mica_chrome();
             snap_ = engine_.query_snapshot();
             load_history_.push_back(snap_.memory_load_percent);
-            tray_.create(hwnd_, d2d_factory_.Get(), dwrite_factory_.Get(), snap_.memory_load_percent, kAppName);
+            tray_.create(
+                hwnd_,
+                d2d_factory_.Get(),
+                dwrite_factory_.Get(),
+                snap_.memory_load_percent,
+                config_.auto_ram_percent_threshold,
+                make_tray_tooltip()
+            );
             RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers, config_.hotkey_vk);
             SetTimer(hwnd_, kTimerRefreshId, 1000, nullptr);
             if (config_.auto_check_updates) {
@@ -2822,8 +2854,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
 
         case WM_CLOSE:
-            ShowWindow(hwnd_, SW_HIDE);
-            trim_self_working_set();
+            if (config_.minimize_on_close) {
+                ShowWindow(hwnd_, SW_HIDE);
+                trim_self_working_set();
+            } else {
+                DestroyWindow(hwnd_);
+            }
             return 0;
 
         case WM_DESTROY: {

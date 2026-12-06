@@ -57,7 +57,7 @@ std::wstring query_process_basename(HANDLE proc) {
         return {};
     }
     const std::wstring_view full(path_buf, len);
-    const size_t sep = full.find_last_of(L"\/");
+    const size_t sep = full.find_last_of(L"\\/");
     if (sep != std::wstring_view::npos && sep + 1 < full.size()) {
         return std::wstring(full.substr(sep + 1));
     }
@@ -207,17 +207,24 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
     }
 
     if (options.working_sets) {
-        if (options.excluded_processes.empty()) {
+        std::unordered_set<std::wstring> excluded;
+        excluded.reserve(options.excluded_processes.size() + 1);
+        for (const auto& name : options.excluded_processes) {
+            if (!name.empty()) {
+                excluded.insert(to_lower_copy(name));
+            }
+        }
+
+        if (options.auto_protect_foreground) {
+            const std::wstring fg_name = query_foreground_process_name();
+            if (!fg_name.empty()) {
+                excluded.insert(to_lower_copy(fg_name));
+            }
+        }
+
+        if (excluded.empty()) {
             exec_mem_list_cmd(L"Working Sets", nt::SystemMemoryListCommand::MemoryEmptyWorkingSets);
         } else {
-            std::unordered_set<std::wstring> excluded;
-            excluded.reserve(options.excluded_processes.size());
-            for (const auto& name : options.excluded_processes) {
-                if (!name.empty()) {
-                    excluded.insert(to_lower_copy(name));
-                }
-            }
-
             const DWORD self_pid = GetCurrentProcessId();
             const auto pids = enumerate_pids();
             for (DWORD pid : pids) {
@@ -418,6 +425,25 @@ bool MemoryEngine::is_fullscreen_app_active() noexcept {
     return state == QUNS_BUSY ||
            state == QUNS_RUNNING_D3D_FULL_SCREEN ||
            state == QUNS_PRESENTATION_MODE;
+}
+
+std::wstring MemoryEngine::query_foreground_process_name() {
+    const HWND fg_hwnd = GetForegroundWindow();
+    if (!fg_hwnd) {
+        return {};
+    }
+
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+    if (fg_pid == 0 || fg_pid == 4 || fg_pid == GetCurrentProcessId()) {
+        return {};
+    }
+
+    UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fg_pid));
+    if (!proc) {
+        return {};
+    }
+    return query_process_basename(proc.get());
 }
 
 std::wstring MemoryEngine::to_lower_copy(std::wstring_view text) {
