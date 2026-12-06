@@ -3,6 +3,8 @@
 #include "gdi_raii.hpp"
 
 #include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <shellapi.h>
 
 #include <cstdint>
@@ -24,7 +26,13 @@ enum TrayCommand : UINT {
 
 class TrayIcon {
 public:
-    bool create(HWND owner, uint32_t initial_percent, const std::wstring& tooltip);
+    bool create(
+        HWND owner,
+        ID2D1Factory* d2d_factory,
+        IDWriteFactory* dwrite_factory,
+        uint32_t initial_percent,
+        const std::wstring& tooltip
+    );
     void destroy() noexcept;
     void update(uint32_t percent, const std::wstring& tooltip);
     void show_context_menu(
@@ -35,8 +43,10 @@ public:
     ) const;
 
 private:
-    static HICON render_percent_icon(uint32_t percent);
+    HICON render_percent_icon(uint32_t percent) const;
 
+    ID2D1Factory* d2d_factory_ = nullptr;
+    IDWriteFactory* dwrite_factory_ = nullptr;
     NOTIFYICONDATAW nid_{};
     gdi::UniqueIcon current_icon_{};
     uint32_t last_percent_ = 999;

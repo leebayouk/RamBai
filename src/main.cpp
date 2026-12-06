@@ -5,44 +5,30 @@
 #include "version.hpp"
 
 #include <windows.h>
-#include <objidl.h>
+#include <objbase.h>
 #include <shellapi.h>
 
-#include <algorithm>
 #include <cstdlib>
 #include <cwchar>
 #include <string_view>
 
-namespace Gdiplus {
-using std::max;
-using std::min;
-}  // namespace Gdiplus
-
-#include <gdiplus.h>
-
 namespace {
 
-class GdiplusSession {
+class ComSession {
 public:
-    GdiplusSession() noexcept {
-        Gdiplus::GdiplusStartupInput input{};
-        ok_ = (Gdiplus::GdiplusStartup(&token_, &input, nullptr) == Gdiplus::Ok);
+    ComSession() noexcept {
+        initialized_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
     }
-
-    ~GdiplusSession() noexcept {
-        if (ok_) {
-            Gdiplus::GdiplusShutdown(token_);
+    ~ComSession() noexcept {
+        if (initialized_) {
+            CoUninitialize();
         }
     }
-
-    GdiplusSession(const GdiplusSession&) = delete;
-    GdiplusSession& operator=(const GdiplusSession&) = delete;
-
-    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    ComSession(const ComSession&) = delete;
+    ComSession& operator=(const ComSession&) = delete;
 
 private:
-    ULONG_PTR token_ = 0;
-    bool ok_ = false;
+    bool initialized_ = false;
 };
 
 int run_cli_mode(rambai::MemoryEngine& engine, const rambai::AppConfig& cfg, std::wstring_view arg) {
@@ -87,7 +73,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     rambai::MemoryEngine engine;
     if (!engine.init()) {
-        MessageBoxW(nullptr, L"Failed to resolve ntdll memory APIs.", rambai::kAppName, MB_ICONERROR);
+        MessageBoxW(nullptr, L"Failed to resolve Windows kernel memory functions.", rambai::kAppName, MB_ICONERROR);
         return 1;
     }
 
@@ -112,14 +98,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    GdiplusSession gdiplus;
-    if (!gdiplus.ok()) {
-        if (single_instance) {
-            CloseHandle(single_instance);
-        }
-        MessageBoxW(nullptr, L"Failed to initialize GDI+.", rambai::kAppName, MB_ICONERROR);
-        return 1;
-    }
+    ComSession com_session;
 
     int exit_code = 0;
     {

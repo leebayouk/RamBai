@@ -214,11 +214,11 @@ bool http_get_bytes(
     uc.dwUrlPathLength = static_cast<DWORD>(path.size());
 
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) {
-        out_error = L"Invalid update URL";
+        out_error = L"Invalid update address";
         return false;
     }
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) {
-        out_error = L"Blocked non-HTTPS URL";
+        out_error = L"Blocked non-HTTPS address";
         return false;
     }
     host.resize(uc.dwHostNameLength);
@@ -233,7 +233,7 @@ bool http_get_bytes(
         0
     ));
     if (!session) {
-        out_error = L"WinHTTP init failed";
+        out_error = L"WinHTTP initialization failed";
         return false;
     }
 
@@ -293,7 +293,7 @@ bool http_get_bytes(
             WINHTTP_NO_HEADER_INDEX
         ) ||
         status_code != 200) {
-        out_error = std::format(L"HTTP {}", status_code);
+        out_error = std::format(L"Server returned status {}", status_code);
         return false;
     }
 
@@ -449,7 +449,7 @@ UpdateInfo check_for_update(const std::wstring& github_repo) {
         const auto exe_url = find_asset_url(body, "rambai.exe");
         if (!exe_url) {
             info.success = false;
-            info.error = L"Release missing RamBai.exe";
+            info.error = L"Release is missing RamBai.exe";
             return info;
         }
         info.update_available = true;
@@ -466,7 +466,7 @@ UpdateInfo check_for_update(const std::wstring& github_repo) {
 UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
     UpdateInstallResult res{};
     if (!info.update_available || info.exe_url.empty()) {
-        res.message = L"No update ready";
+        res.message = L"No update is ready";
         return res;
     }
 
@@ -478,7 +478,7 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
     }
 
     if (!validate_pe_image(exe_bytes)) {
-        res.message = L"Downloaded file is not a valid PE binary";
+        res.message = L"Downloaded file is not a valid Windows executable";
         return res;
     }
 
@@ -492,7 +492,7 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
         const auto expected = find_expected_sha256(sums_text, "rambai.exe");
         std::string actual;
         if (!expected || !compute_sha256_hex(exe_bytes, actual) || actual != *expected) {
-            res.message = L"SHA-256 verification failed";
+            res.message = L"SHA-256 checksum verification failed";
             return res;
         }
     }
@@ -511,7 +511,7 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
     {
         std::ofstream out(std::filesystem::path(new_exe), std::ios::binary | std::ios::trunc);
         if (!out) {
-            res.message = L"Cannot write staged update";
+            res.message = L"Cannot write staged update file";
             return res;
         }
         out.write(exe_bytes.data(), static_cast<std::streamsize>(exe_bytes.size()));
@@ -524,14 +524,14 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
     DeleteFileW(old_exe.c_str());
     if (!MoveFileExW(cur_exe.c_str(), old_exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(new_exe.c_str());
-        res.message = L"Cannot stage current binary";
+        res.message = L"Cannot stage current executable";
         return res;
     }
 
     if (!MoveFileExW(new_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         MoveFileExW(old_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
         DeleteFileW(new_exe.c_str());
-        res.message = L"Cannot swap new binary";
+        res.message = L"Cannot replace executable";
         return res;
     }
 

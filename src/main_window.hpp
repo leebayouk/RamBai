@@ -7,6 +7,9 @@
 #include "updater.hpp"
 
 #include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <memory>
@@ -26,6 +29,7 @@ public:
 private:
     enum class ControlId : int {
         None = 0,
+        BtnLogoAbout,
         BtnMinimize,
         BtnClose,
         BtnSafeClean,
@@ -39,14 +43,17 @@ private:
         ChkAutoClean,
         ChkPauseFullscreen,
         BtnUpdate,
-        BtnOpenIni
+        BtnOpenIni,
+        BtnBackDashboard,
+        BtnOpenGitHub
     };
 
     enum class ItemKind : uint8_t {
         Button,
         Checkbox,
         Toggle,
-        WindowControl
+        WindowControl,
+        BrandLogo
     };
 
     struct UiItem {
@@ -67,6 +74,8 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam);
 
+    bool init_d2d();
+    void ensure_render_target();
     void apply_dark_mica_chrome();
     void rebuild_layout();
     void refresh_telemetry();
@@ -76,6 +85,8 @@ private:
     void start_update_install();
     void trim_self_working_set() const noexcept;
     void paint(HDC hdc);
+    void paint_dashboard(ID2D1RenderTarget* rt, int w, int h);
+    void paint_about(ID2D1RenderTarget* rt, int w, int h);
     void handle_click(ControlId id);
     ControlId hit_test(POINT pt) const noexcept;
     int sx(int logical_px) const noexcept;
@@ -87,6 +98,13 @@ private:
     UINT dpi_ = 96;
     UINT msg_taskbar_created_ = 0;
     bool mica_enabled_ = false;
+    bool show_about_ = false;
+
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dc_rt_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
+    std::wstring ui_font_family_ = L"Segoe UI";
 
     MemorySnapshot snap_{};
     TrayIcon tray_{};
