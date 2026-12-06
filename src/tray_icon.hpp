@@ -1,0 +1,46 @@
+#pragma once
+
+#include "gdi_raii.hpp"
+
+#include <windows.h>
+#include <shellapi.h>
+
+#include <cstdint>
+#include <string>
+
+namespace rambai {
+
+constexpr UINT kMsgTrayIcon = WM_APP + 1;
+
+enum TrayCommand : UINT {
+    kCmdShowHide = 1001,
+    kCmdSafeClean = 1002,
+    kCmdDeepClean = 1003,
+    kCmdToggleAuto = 1004,
+    kCmdCheckUpdate = 1005,
+    kCmdOpenIni = 1006,
+    kCmdExit = 1007
+};
+
+class TrayIcon {
+public:
+    bool create(HWND owner, uint32_t initial_percent, const std::wstring& tooltip);
+    void destroy() noexcept;
+    void update(uint32_t percent, const std::wstring& tooltip);
+    void show_context_menu(
+        HWND owner,
+        bool window_visible,
+        bool auto_enabled,
+        const std::wstring& update_label
+    ) const;
+
+private:
+    static HICON render_percent_icon(uint32_t percent);
+
+    NOTIFYICONDATAW nid_{};
+    gdi::UniqueIcon current_icon_{};
+    uint32_t last_percent_ = 999;
+    bool added_ = false;
+};
+
+}  // namespace rambai
