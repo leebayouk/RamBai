@@ -1391,7 +1391,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     // Bottom status bar.
     const float foot_y = rf(sx(520));
     const float foot_h = rf(sx(20));
-    const float sdot_r = rf(sx(3.5f));
+    const float sdot_r = rf(sx(7)) * 0.5f;
     ComPtr<ID2D1SolidColorBrush> sdot_brush;
     if (SUCCEEDED(rt->CreateSolidColorBrush(status_is_alert_ ? col_warn : col_ok, &sdot_brush))) {
         rt->FillEllipse(
@@ -1486,13 +1486,10 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
     );
 
     const std::wstring how_body =
-        L"• Live Kernel Telemetry: Reads Windows memory page lists and system file cache directly from ntdll.dll every second.
-"
-        L"• Safe Clean: Purges the Standby Page List and combines duplicate physical memory pages without evicting active application working sets.
-"
-        L"• Deep Clean: Empties working sets, flushes modified pages, trims system file and registry caches, and clears standby memory.
-"
-        L"• Smart Auto-Clean: Monitors memory pressure automatically and pauses while fullscreen games or applications are running.";
+        L"\u2022 Live Kernel Telemetry: Reads Windows memory page lists and system file cache directly from ntdll.dll every second.\n"
+        L"\u2022 Safe Clean: Purges the Standby Page List and combines duplicate physical memory pages without evicting active application working sets.\n"
+        L"\u2022 Deep Clean: Empties working sets, flushes modified pages, trims system file and registry caches, and clears standby memory.\n"
+        L"\u2022 Smart Auto-Clean: Monitors memory pressure automatically and pauses while fullscreen games or applications are running.";
 
     draw_dwrite_text(
         rt,
@@ -1525,11 +1522,9 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
     );
 
     const std::wstring tech_body =
-        L"• Core: Native C++20 and Win32 Application Programming Interface with zero external user interface frameworks.
-"
-        L"• Graphics: Direct2D vector rendering, DirectWrite typography, and native Windows 11 Dark Mica backdrop.
-"
-        L"• System and Updates: Windows NT Kernel Memory APIs, WinHTTP, and SHA-256 verification via Windows Cryptography.";
+        L"\u2022 Core: Native C++20 and Win32 Application Programming Interface with zero external user interface frameworks.\n"
+        L"\u2022 Graphics: Direct2D vector rendering, DirectWrite typography, and native Windows 11 Dark Mica backdrop.\n"
+        L"\u2022 System and Updates: Windows NT Kernel Memory APIs, WinHTTP, and SHA-256 verification via Windows Cryptography.";
 
     draw_dwrite_text(
         rt,
