@@ -1,17 +1,47 @@
 #include "tray_icon.hpp"
 
+#include <objidl.h>
+
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 #include <format>
+#include <memory>
+#include <vector>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+
+#include <gdiplus.h>
 
 namespace rambai {
+
+namespace {
+
+void add_rounded_rect(Gdiplus::GraphicsPath& path, Gdiplus::RectF r, Gdiplus::REAL radius) {
+    const Gdiplus::REAL max_r = std::min(r.Width, r.Height) * 0.5f;
+    const Gdiplus::REAL cr = std::clamp(radius, 0.0f, max_r);
+    if (cr <= 0.1f) {
+        path.AddRectangle(r);
+        return;
+    }
+    const Gdiplus::REAL d = cr * 2.0f;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+}  // namespace
 
 HICON TrayIcon::render_percent_icon(uint32_t percent) {
     const int size = GetSystemMetrics(SM_CXSMICON);
     const int dim = (size >= 16 && size <= 64) ? size : 16;
 
     HDC screen_dc = GetDC(nullptr);
-    gdi::MemDC mem_dc(screen_dc);
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -25,61 +55,97 @@ HICON TrayIcon::render_percent_icon(uint32_t percent) {
     gdi::UniqueBitmap color_bmp(
         CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0)
     );
-    gdi::UniqueBitmap mask_bmp(CreateBitmap(dim, dim, 1, 1, nullptr));
     ReleaseDC(nullptr, screen_dc);
 
-    if (!mem_dc || !color_bmp || !mask_bmp) {
+    const size_t mask_stride = static_cast<size_t>(((dim + 15) / 16) * 2);
+    std::vector<BYTE> mask_bytes(mask_stride * static_cast<size_t>(dim), 0);
+    gdi::UniqueBitmap mask_bmp(CreateBitmap(dim, dim, 1, 1, mask_bytes.data()));
+
+    if (!color_bmp || !mask_bmp || !bits) {
         return LoadIconW(nullptr, IDI_APPLICATION);
     }
 
-    HGDIOBJ old_bmp = SelectObject(mem_dc.get(), color_bmp.get());
+    std::memset(bits, 0, static_cast<size_t>(dim) * static_cast<size_t>(dim) * 4u);
 
-    COLORREF bg_color = RGB(24, 138, 88);
-    if (percent >= 85) {
-        bg_color = RGB(204, 58, 58);
-    } else if (percent >= 70) {
-        bg_color = RGB(202, 138, 28);
-    }
+    {
+        Gdiplus::Bitmap canvas(
+            dim,
+            dim,
+            dim * 4,
+            PixelFormat32bppPARGB,
+            static_cast<BYTE*>(bits)
+        );
+        Gdiplus::Graphics g(&canvas);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
-    gdi::UniqueBrush bg(CreateSolidBrush(bg_color));
-    RECT rc{0, 0, dim, dim};
-    FillRect(mem_dc.get(), &rc, bg.get());
-
-    const uint32_t clamped = std::min<uint32_t>(percent, 99);
-    const std::wstring text = std::format(L"{}", clamped);
-
-    gdi::UniqueFont font(CreateFontW(
-        -MulDiv(dim <= 16 ? 8 : 9, dim, 16),
-        0,
-        0,
-        0,
-        FW_BOLD,
-        FALSE,
-        FALSE,
-        FALSE,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_SWISS,
-        L"Segoe UI"
-    ));
-
-    HGDIOBJ old_font = SelectObject(mem_dc.get(), font.get());
-    SetBkMode(mem_dc.get(), TRANSPARENT);
-    SetTextColor(mem_dc.get(), RGB(255, 255, 255));
-    DrawTextW(mem_dc.get(), text.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    if (bits) {
-        auto* px = static_cast<uint32_t*>(bits);
-        const size_t total = static_cast<size_t>(dim) * static_cast<size_t>(dim);
-        for (size_t i = 0; i < total; ++i) {
-            px[i] |= 0xFF000000u;
+        Gdiplus::Color top_col(255, 28, 158, 102);
+        Gdiplus::Color bot_col(255, 18, 114, 74);
+        if (percent >= 85) {
+            top_col = Gdiplus::Color(255, 224, 68, 68);
+            bot_col = Gdiplus::Color(255, 168, 38, 42);
+        } else if (percent >= 70) {
+            top_col = Gdiplus::Color(255, 226, 156, 36);
+            bot_col = Gdiplus::Color(255, 174, 112, 18);
         }
-    }
 
-    SelectObject(mem_dc.get(), old_font);
-    SelectObject(mem_dc.get(), old_bmp);
+        const auto fdim = static_cast<Gdiplus::REAL>(dim);
+        const Gdiplus::RectF bg_rc(0.0f, 0.0f, fdim, fdim);
+        Gdiplus::GraphicsPath bg_path;
+        add_rounded_rect(bg_path, bg_rc, fdim * 0.22f);
+
+        Gdiplus::LinearGradientBrush bg_brush(
+            Gdiplus::PointF(0.0f, 0.0f),
+            Gdiplus::PointF(0.0f, fdim),
+            top_col,
+            bot_col
+        );
+        g.FillPath(&bg_brush, &bg_path);
+
+        const uint32_t clamped = std::min<uint32_t>(percent, 99);
+        const std::wstring text = std::format(L"{}", clamped);
+
+        std::unique_ptr<Gdiplus::StringFormat> fmt(
+            Gdiplus::StringFormat::GenericTypographic()->Clone()
+        );
+        fmt->SetAlignment(Gdiplus::StringAlignmentCenter);
+        fmt->SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        fmt->SetFormatFlags(
+            fmt->GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsNoClip
+        );
+
+        Gdiplus::FontFamily family(L"Segoe UI");
+        const int font_style = Gdiplus::FontStyleBold;
+
+        // Pick the largest pixel size that fits cleanly inside the tray icon without clipping.
+        Gdiplus::REAL px = fdim * (clamped < 10 ? 0.90f : 0.80f);
+        Gdiplus::RectF measured{};
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            Gdiplus::Font test_font(&family, px, font_style, Gdiplus::UnitPixel);
+            g.MeasureString(
+                text.c_str(),
+                static_cast<INT>(text.size()),
+                &test_font,
+                Gdiplus::PointF(0.0f, 0.0f),
+                fmt.get(),
+                &measured
+            );
+            if (measured.Width <= fdim - 0.5f) {
+                break;
+            }
+            px -= std::max(0.5f, fdim * 0.04f);
+        }
+
+        Gdiplus::Font font(&family, px, font_style, Gdiplus::UnitPixel);
+        const Gdiplus::RectF text_rc(-1.0f, -0.5f, fdim + 2.0f, fdim + 1.0f);
+        const Gdiplus::RectF shadow_rc(-1.0f, 0.5f, fdim + 2.0f, fdim + 1.0f);
+
+        Gdiplus::SolidBrush shadow_brush(Gdiplus::Color(110, 0, 0, 0));
+        Gdiplus::SolidBrush text_brush(Gdiplus::Color(255, 255, 255, 255));
+        g.DrawString(text.c_str(), static_cast<INT>(text.size()), &font, shadow_rc, fmt.get(), &shadow_brush);
+        g.DrawString(text.c_str(), static_cast<INT>(text.size()), &font, text_rc, fmt.get(), &text_brush);
+    }
 
     ICONINFO ii{};
     ii.fIcon = TRUE;

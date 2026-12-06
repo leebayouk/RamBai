@@ -38,9 +38,6 @@ private:
     HandleT handle_ = nullptr;
 };
 
-using UniqueFont = UniqueGdi<HFONT>;
-using UniqueBrush = UniqueGdi<HBRUSH>;
-using UniquePen = UniqueGdi<HPEN>;
 using UniqueBitmap = UniqueGdi<HBITMAP>;
 
 class UniqueIcon {

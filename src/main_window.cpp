@@ -4,12 +4,22 @@
 #include "version.hpp"
 
 #include <dwmapi.h>
+#include <objidl.h>
 #include <psapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstring>
 #include <format>
+#include <memory>
 #include <thread>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+
+#include <gdiplus.h>
 
 namespace rambai {
 
@@ -22,39 +32,136 @@ constexpr int kHotkeyId = 1;
 constexpr UINT kMsgUpdateCheckDone = WM_APP + 10;
 constexpr UINT kMsgUpdateInstallDone = WM_APP + 11;
 
-constexpr int kLogicalWidth = 468;
-constexpr int kLogicalHeight = 426;
+constexpr int kLogicalWidth = 480;
+constexpr int kLogicalHeight = 468;
 
+// Windows 11 DWM attribute IDs.
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmBorderColor = 34;
+constexpr DWORD kDwmSystemBackdropType = 38;
 constexpr DWORD kDwmCornerRound = 2;
+constexpr DWORD kDwmBackdropMica = 2;
+constexpr DWORD kDwmBackdropMicaAlt = 4;
 
-constexpr COLORREF kColBg = RGB(18, 20, 24);
-constexpr COLORREF kColCard = RGB(26, 29, 36);
-constexpr COLORREF kColBorder = RGB(45, 50, 62);
-constexpr COLORREF kColText = RGB(236, 240, 246);
-constexpr COLORREF kColMuted = RGB(148, 158, 174);
-constexpr COLORREF kColAccent = RGB(56, 139, 253);
-constexpr COLORREF kColAccentHover = RGB(84, 158, 255);
-constexpr COLORREF kColBtn = RGB(36, 41, 51);
-constexpr COLORREF kColBtnHover = RGB(48, 55, 68);
-constexpr COLORREF kColDanger = RGB(204, 58, 58);
-constexpr COLORREF kColActive = RGB(66, 146, 255);
-constexpr COLORREF kColModified = RGB(232, 168, 56);
-constexpr COLORREF kColStandby = RGB(56, 189, 178);
-constexpr COLORREF kColTrack = RGB(34, 38, 48);
-constexpr COLORREF kColOk = RGB(62, 196, 128);
-constexpr COLORREF kColWarn = RGB(232, 168, 56);
+Gdiplus::REAL rf(int v) noexcept {
+    return static_cast<Gdiplus::REAL>(v);
+}
 
-void draw_round_rect(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
-    gdi::UniqueBrush brush(CreateSolidBrush(fill));
-    gdi::UniquePen pen(CreatePen(PS_SOLID, 1, border));
-    HGDIOBJ old_b = SelectObject(hdc, brush.get());
-    HGDIOBJ old_p = SelectObject(hdc, pen.get());
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, old_p);
-    SelectObject(hdc, old_b);
+Gdiplus::RectF to_rectf(const RECT& r) noexcept {
+    return Gdiplus::RectF(
+        static_cast<Gdiplus::REAL>(r.left),
+        static_cast<Gdiplus::REAL>(r.top),
+        static_cast<Gdiplus::REAL>(r.right - r.left),
+        static_cast<Gdiplus::REAL>(r.bottom - r.top)
+    );
+}
+
+void add_rounded_rect(Gdiplus::GraphicsPath& path, Gdiplus::RectF r, Gdiplus::REAL radius) {
+    const Gdiplus::REAL max_r = std::min(r.Width, r.Height) * 0.5f;
+    const Gdiplus::REAL cr = std::clamp(radius, 0.0f, max_r);
+    if (cr <= 0.1f) {
+        path.AddRectangle(r);
+        return;
+    }
+    const Gdiplus::REAL d = cr * 2.0f;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void fill_rounded_rect(
+    Gdiplus::Graphics& g,
+    Gdiplus::RectF r,
+    Gdiplus::REAL radius,
+    const Gdiplus::Brush& brush
+) {
+    Gdiplus::GraphicsPath path;
+    add_rounded_rect(path, r, radius);
+    g.FillPath(&brush, &path);
+}
+
+void draw_rounded_card(
+    Gdiplus::Graphics& g,
+    Gdiplus::RectF r,
+    Gdiplus::REAL radius,
+    Gdiplus::Color fill,
+    Gdiplus::Color border
+) {
+    Gdiplus::GraphicsPath path;
+    add_rounded_rect(path, r, radius);
+    Gdiplus::SolidBrush fill_brush(fill);
+    Gdiplus::Pen border_pen(border, 1.0f);
+    g.FillPath(&fill_brush, &path);
+    g.DrawPath(&border_pen, &path);
+}
+
+void draw_rambai_logo(Gdiplus::Graphics& g, Gdiplus::REAL x, Gdiplus::REAL y, Gdiplus::REAL s) {
+    const Gdiplus::REAL pad = s * 0.04f;
+    const Gdiplus::REAL w = s - pad * 2.0f;
+    const Gdiplus::RectF outer(x + pad, y + pad, w, w);
+
+    Gdiplus::GraphicsPath bg_path;
+    add_rounded_rect(bg_path, outer, s * 0.24f);
+
+    Gdiplus::LinearGradientBrush bg_brush(
+        Gdiplus::PointF(x, y),
+        Gdiplus::PointF(x + s, y + s),
+        Gdiplus::Color(255, 24, 30, 44),
+        Gdiplus::Color(255, 13, 17, 26)
+    );
+    g.FillPath(&bg_brush, &bg_path);
+
+    Gdiplus::Pen border_pen(Gdiplus::Color(255, 66, 168, 255), std::max(1.0f, s * 0.06f));
+    g.DrawPath(&border_pen, &bg_path);
+
+    const Gdiplus::REAL chip_x = x + s * 0.20f;
+    const Gdiplus::REAL chip_y = y + s * 0.30f;
+    const Gdiplus::REAL chip_w = s * 0.60f;
+    const Gdiplus::REAL chip_h = s * 0.36f;
+    Gdiplus::SolidBrush chip_brush(Gdiplus::Color(255, 62, 146, 255));
+    fill_rounded_rect(g, Gdiplus::RectF(chip_x, chip_y, chip_w, chip_h), s * 0.05f, chip_brush);
+
+    Gdiplus::SolidBrush die_brush(Gdiplus::Color(255, 17, 21, 30));
+    const Gdiplus::REAL die_w = chip_w * 0.22f;
+    const Gdiplus::REAL die_h = chip_h * 0.56f;
+    const Gdiplus::REAL die_y = chip_y + (chip_h - die_h) * 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        const Gdiplus::REAL die_x = chip_x + chip_w * (0.09f + static_cast<Gdiplus::REAL>(i) * 0.30f);
+        fill_rounded_rect(g, Gdiplus::RectF(die_x, die_y, die_w, die_h), s * 0.025f, die_brush);
+    }
+
+    Gdiplus::SolidBrush pin_brush(Gdiplus::Color(255, 56, 214, 196));
+    const Gdiplus::REAL pin_w = std::max(1.2f, s * 0.065f);
+    const Gdiplus::REAL pin_h = std::max(2.0f, s * 0.11f);
+    const Gdiplus::REAL pin_y = chip_y + chip_h + s * 0.045f;
+    for (int i = 0; i < 5; ++i) {
+        const Gdiplus::REAL pin_x = chip_x + chip_w * (0.06f + static_cast<Gdiplus::REAL>(i) * 0.205f);
+        g.FillRectangle(&pin_brush, pin_x, pin_y, pin_w, pin_h);
+    }
+}
+
+void draw_text(
+    Gdiplus::Graphics& g,
+    const std::wstring& text,
+    const Gdiplus::Font& font,
+    Gdiplus::RectF rect,
+    Gdiplus::Color color,
+    Gdiplus::StringAlignment h_align,
+    Gdiplus::StringAlignment v_align = Gdiplus::StringAlignmentCenter,
+    bool ellipsis = false
+) {
+    std::unique_ptr<Gdiplus::StringFormat> fmt(Gdiplus::StringFormat::GenericTypographic()->Clone());
+    fmt->SetAlignment(h_align);
+    fmt->SetLineAlignment(v_align);
+    fmt->SetFormatFlags(fmt->GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+    if (ellipsis) {
+        fmt->SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    }
+    Gdiplus::SolidBrush brush(color);
+    g.DrawString(text.c_str(), static_cast<INT>(text.size()), &font, rect, fmt.get(), &brush);
 }
 
 }  // namespace
@@ -63,7 +170,7 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
     : engine_(engine),
       config_(config),
       ini_path_(std::move(ini_path)),
-      status_line_(std::format(L"{} v{} | Ready. Hotkey: Ctrl+Alt+R", kAppName, kAppVersionW)) {}
+      status_line_(std::format(L"Ready  |  Hotkey: Ctrl+Alt+R")) {}
 
 int MainWindow::sx(int logical_px) const noexcept {
     return MulDiv(logical_px, static_cast<int>(dpi_), 96);
@@ -102,7 +209,9 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
         return false;
     }
 
-    const DWORD style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
+    // Standard top-level style paired with WM_NCCALCSIZE=0 removes the OS header
+    // while enabling native Windows 11 Dark Mica, rounded corners, and drop shadow.
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const int init_w = kLogicalWidth;
     const int init_h = kLogicalHeight;
     const int screen_w = GetSystemMetrics(SM_CXSCREEN);
@@ -134,9 +243,16 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     const int scaled_h = sx(kLogicalHeight);
     const int cx = std::max<int>(0, (screen_w - scaled_w) / 2);
     const int cy = std::max<int>(0, (screen_h - scaled_h) / 2);
-    SetWindowPos(hwnd_, nullptr, cx, cy, scaled_w, scaled_h, SWP_NOZORDER);
+    SetWindowPos(
+        hwnd_,
+        nullptr,
+        cx,
+        cy,
+        scaled_w,
+        scaled_h,
+        SWP_NOZORDER | SWP_FRAMECHANGED
+    );
 
-    recreate_fonts();
     rebuild_layout();
 
     if (!start_minimized) {
@@ -148,40 +264,30 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     return true;
 }
 
-void MainWindow::apply_frameless_chrome() const {
+void MainWindow::apply_dark_mica_chrome() {
     const BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
 
     const DWORD corner = kDwmCornerRound;
     DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &corner, sizeof(corner));
 
-    const COLORREF border = kColBorder;
+    const COLORREF border = RGB(58, 66, 82);
     DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &border, sizeof(border));
-}
 
-void MainWindow::recreate_fonts() {
-    auto make_font = [&](int pt, int weight) {
-        return gdi::UniqueFont(CreateFontW(
-            -MulDiv(pt, static_cast<int>(dpi_), 72),
-            0,
-            0,
-            0,
-            weight,
-            FALSE,
-            FALSE,
-            FALSE,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS,
-            L"Segoe UI"
-        ));
-    };
+    DWORD backdrop = kDwmBackdropMica;
+    HRESULT hr = DwmSetWindowAttribute(hwnd_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+    if (FAILED(hr)) {
+        backdrop = kDwmBackdropMicaAlt;
+        hr = DwmSetWindowAttribute(hwnd_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+    }
 
-    font_big_ = make_font(20, FW_BOLD);
-    font_body_ = make_font(9, FW_NORMAL);
-    font_small_ = make_font(8, FW_NORMAL);
+    if (SUCCEEDED(hr)) {
+        mica_enabled_ = true;
+        const MARGINS margins{-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    } else {
+        mica_enabled_ = false;
+    }
 }
 
 void MainWindow::rebuild_layout() {
@@ -193,40 +299,38 @@ void MainWindow::rebuild_layout() {
     const int gap = sx(10);
     const int half_w = (full_w - gap) / 2;
 
-    const int card_right = w - pad;
-    const int ctrl_y = sx(22);
-    const int ctrl_h = sx(20);
-    const int ctrl_w = sx(24);
+    // Compact frameless window controls (top-right).
+    const int ctrl_y = sx(14);
+    const int ctrl_h = sx(24);
+    const int ctrl_w = sx(28);
     items_.push_back({
         ControlId::BtnMinimize,
-        {card_right - sx(64), ctrl_y, card_right - sx(64) + ctrl_w, ctrl_y + ctrl_h},
+        {w - pad - ctrl_w * 2 - sx(6), ctrl_y, w - pad - ctrl_w - sx(6), ctrl_y + ctrl_h},
         L"-",
-        true,
+        ItemKind::WindowControl,
         false,
-        true,
         false,
         false
     });
     items_.push_back({
         ControlId::BtnClose,
-        {card_right - sx(36), ctrl_y, card_right - sx(36) + ctrl_w, ctrl_y + ctrl_h},
+        {w - pad - ctrl_w, ctrl_y, w - pad, ctrl_y + ctrl_h},
         L"x",
-        true,
+        ItemKind::WindowControl,
         false,
-        true,
         true,
         false
     });
 
-    const int btn_y = sx(156);
-    const int btn_h = sx(36);
+    // Primary clean action buttons.
+    const int btn_y = sx(196);
+    const int btn_h = sx(38);
     items_.push_back({
         ControlId::BtnSafeClean,
         {pad, btn_y, pad + half_w, btn_y + btn_h},
         L"Safe Clean (Game-Friendly)",
+        ItemKind::Button,
         true,
-        true,
-        false,
         false,
         false
     });
@@ -234,21 +338,25 @@ void MainWindow::rebuild_layout() {
         ControlId::BtnDeepClean,
         {pad + half_w + gap, btn_y, pad + full_w, btn_y + btn_h},
         L"Deep Clean (Selected)",
-        true,
-        false,
+        ItemKind::Button,
         false,
         false,
         false
     });
 
-    const int chk_y0 = sx(222);
+    // Deep Clean targets inside card (2x3 grid).
+    const int card_in_x = pad + sx(14);
+    const int card_in_w = full_w - sx(28);
+    const int col_gap = sx(12);
+    const int col_w = (card_in_w - col_gap) / 2;
+    const int chk_y0 = sx(268);
     const int chk_h = sx(24);
-    const int chk_step = sx(26);
+    const int chk_step = sx(25);
 
     auto add_chk = [&](ControlId id, int col, int row, const wchar_t* label, bool checked) {
-        const int x = pad + col * (half_w + gap);
+        const int x = card_in_x + col * (col_w + col_gap);
         const int y = chk_y0 + row * chk_step;
-        items_.push_back({id, {x, y, x + half_w, y + chk_h}, label, false, false, false, false, checked});
+        items_.push_back({id, {x, y, x + col_w, y + chk_h}, label, ItemKind::Checkbox, false, false, checked});
     };
 
     add_chk(ControlId::ChkWorkingSets, 0, 0, L"Working Sets", config_.deep_clean.working_sets);
@@ -258,32 +366,32 @@ void MainWindow::rebuild_layout() {
     add_chk(ControlId::ChkCombine, 0, 2, L"Combine Physical Pages", config_.deep_clean.combine_pages);
     add_chk(ControlId::ChkRegistry, 1, 2, L"Registry Cache", config_.deep_clean.registry_cache);
 
-    const int auto_y = sx(326);
+    // Smart Auto-Clean toggles inside lower card.
+    const int tog_y = sx(366);
     items_.push_back({
         ControlId::ChkAutoClean,
-        {pad, auto_y, pad + half_w, auto_y + chk_h},
+        {card_in_x, tog_y, card_in_x + col_w, tog_y + chk_h},
         L"Smart Auto-Clean",
-        false,
-        false,
+        ItemKind::Toggle,
         false,
         false,
         config_.auto_clean_enabled
     });
     items_.push_back({
         ControlId::ChkPauseFullscreen,
-        {pad + half_w + gap, auto_y, pad + full_w, auto_y + chk_h},
+        {card_in_x + col_w + col_gap, tog_y, card_in_x + card_in_w, tog_y + chk_h},
         L"Pause in Fullscreen",
-        false,
-        false,
+        ItemKind::Toggle,
         false,
         false,
         config_.pause_in_fullscreen
     });
 
-    const int util_y = sx(356);
+    // Utility buttons inside Smart Auto-Clean card.
+    const int util_y = sx(398);
     const int util_h = sx(24);
-    const int ini_w = sx(70);
-    const int upd_w = sx(106);
+    const int ini_w = sx(66);
+    const int upd_w = sx(104);
 
     std::wstring upd_label = L"Check Update";
     bool upd_primary = false;
@@ -296,20 +404,18 @@ void MainWindow::rebuild_layout() {
 
     items_.push_back({
         ControlId::BtnUpdate,
-        {pad + full_w - ini_w - sx(8) - upd_w, util_y, pad + full_w - ini_w - sx(8), util_y + util_h},
+        {card_in_x + card_in_w - ini_w - sx(8) - upd_w, util_y, card_in_x + card_in_w - ini_w - sx(8), util_y + util_h},
         upd_label,
-        true,
+        ItemKind::Button,
         upd_primary,
-        false,
         false,
         false
     });
     items_.push_back({
         ControlId::BtnOpenIni,
-        {pad + full_w - ini_w, util_y, pad + full_w, util_y + util_h},
+        {card_in_x + card_in_w - ini_w, util_y, card_in_x + card_in_w, util_y + util_h},
         L"Edit INI",
-        true,
-        false,
+        ItemKind::Button,
         false,
         false,
         false
@@ -374,6 +480,7 @@ void MainWindow::evaluate_auto_clean() {
 void MainWindow::execute_clean(const CleanOptions& opts, const wchar_t* tag) {
     const CleanReport rep = engine_.run_clean(opts);
     snap_ = engine_.query_snapshot();
+    status_is_alert_ = (rep.steps_failed > 0);
 
     if (rep.steps_failed == 0) {
         status_line_ = std::format(
@@ -406,6 +513,7 @@ void MainWindow::start_update_check(bool silent) {
     update_busy_ = true;
     update_silent_check_ = silent;
     if (!silent) {
+        status_is_alert_ = false;
         status_line_ = L"Checking GitHub for updates...";
     }
     rebuild_layout();
@@ -430,6 +538,7 @@ void MainWindow::start_update_install() {
         return;
     }
     update_busy_ = true;
+    status_is_alert_ = false;
     status_line_ = L"Downloading " + pending_update_.latest_tag + L"...";
     rebuild_layout();
     if (IsWindowVisible(hwnd_)) {
@@ -535,191 +644,439 @@ void MainWindow::handle_click(ControlId id) {
 void MainWindow::paint(HDC hdc) {
     RECT client{};
     GetClientRect(hwnd_, &client);
-    const int w = client.right - client.left;
-    const int h = client.bottom - client.top;
+    const int w = static_cast<int>(client.right - client.left);
+    const int h = static_cast<int>(client.bottom - client.top);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
 
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
     gdi::MemDC mem_dc(hdc);
-    gdi::UniqueBitmap back_buf(CreateCompatibleBitmap(hdc, w, h));
+    gdi::UniqueBitmap back_buf(CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!mem_dc || !back_buf || !bits) {
+        return;
+    }
+
     HGDIOBJ old_bmp = SelectObject(mem_dc.get(), back_buf.get());
-    HDC g = mem_dc.get();
+    std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
 
-    gdi::UniqueBrush bg_brush(CreateSolidBrush(kColBg));
-    FillRect(g, &client, bg_brush.get());
     {
-        gdi::UniquePen frame_pen(CreatePen(PS_SOLID, 1, kColBorder));
-        HGDIOBJ old_p = SelectObject(g, frame_pen.get());
-        HGDIOBJ old_b = SelectObject(g, GetStockObject(NULL_BRUSH));
-        Rectangle(g, 0, 0, w, h);
-        SelectObject(g, old_b);
-        SelectObject(g, old_p);
-    }
-    SetBkMode(g, TRANSPARENT);
+        Gdiplus::Bitmap canvas(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Graphics g(&canvas);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
-    const int pad = sx(18);
-    const int card_r = sx(10);
-
-    RECT top_card{pad, sx(14), w - pad, sx(144)};
-    draw_round_rect(g, top_card, card_r, kColCard, kColBorder);
-
-    HGDIOBJ old_font = SelectObject(g, font_big_.get());
-    SetTextColor(g, kColText);
-    const std::wstring pct_str = std::format(L"{}%", snap_.memory_load_percent);
-    RECT pct_rc{top_card.left + sx(14), top_card.top + sx(10), top_card.left + sx(108), top_card.top + sx(52)};
-    DrawTextW(g, pct_str.c_str(), -1, &pct_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    SelectObject(g, font_body_.get());
-    SetTextColor(g, kColMuted);
-    const uint64_t used_phys =
-        (snap_.total_phys_bytes >= snap_.avail_phys_bytes)
-            ? (snap_.total_phys_bytes - snap_.avail_phys_bytes)
-            : 0;
-    const std::wstring phys_str = std::format(
-        L"{} / {} used",
-        MemoryEngine::format_bytes(used_phys),
-        MemoryEngine::format_bytes(snap_.total_phys_bytes)
-    );
-    RECT phys_rc{top_card.left + sx(108), top_card.top + sx(12), top_card.right - sx(136), top_card.top + sx(32)};
-    DrawTextW(g, phys_str.c_str(), -1, &phys_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    const std::wstring cache_str = snap_.has_file_cache
-        ? std::format(L"File Cache: {}", MemoryEngine::format_bytes(snap_.file_cache_bytes))
-        : L"File Cache: N/A";
-    RECT cache_rc{top_card.left + sx(108), top_card.top + sx(32), top_card.right - sx(14), top_card.top + sx(50)};
-    DrawTextW(g, cache_str.c_str(), -1, &cache_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    const bool ready = engine_.is_elevated() && engine_.has_profile_priv();
-    RECT badge_rc{top_card.right - sx(130), top_card.top + sx(8), top_card.right - sx(72), top_card.top + sx(28)};
-    draw_round_rect(g, badge_rc, sx(6), kColBg, ready ? kColOk : kColWarn);
-    SelectObject(g, font_small_.get());
-    SetTextColor(g, ready ? kColOk : kColWarn);
-    DrawTextW(g, ready ? L"ADMIN" : L"LIMITED", -1, &badge_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    RECT bar_rc{top_card.left + sx(14), top_card.top + sx(62), top_card.right - sx(14), top_card.top + sx(80)};
-    draw_round_rect(g, bar_rc, sx(6), kColTrack, kColBorder);
-
-    if (snap_.total_phys_bytes > 0) {
-        const int inner_w = static_cast<int>(bar_rc.right - bar_rc.left) - 2;
-        const auto seg_w = [&](uint64_t bytes) -> int {
-            return static_cast<int>(
-                (static_cast<double>(bytes) / static_cast<double>(snap_.total_phys_bytes)) * inner_w
+        // Dark Mica backdrop (Windows 11 transparent pass-through) or dark Mica-tinted fallback (Windows 10).
+        if (!mica_enabled_) {
+            Gdiplus::LinearGradientBrush bg_grad(
+                Gdiplus::PointF(0.0f, 0.0f),
+                Gdiplus::PointF(rf(w), rf(h)),
+                Gdiplus::Color(255, 22, 25, 33),
+                Gdiplus::Color(255, 14, 16, 22)
             );
-        };
+            g.FillRectangle(&bg_grad, 0.0f, 0.0f, rf(w), rf(h));
 
-        int x = static_cast<int>(bar_rc.left) + 1;
-        auto draw_seg = [&](uint64_t bytes, COLORREF col) {
-            const int max_w = std::max<int>(0, static_cast<int>(bar_rc.right - 1) - x);
-            const int sw = std::clamp<int>(seg_w(bytes), 0, max_w);
-            if (sw <= 0) {
-                return;
-            }
-            RECT sr{x, bar_rc.top + 1, x + sw, bar_rc.bottom - 1};
-            gdi::UniqueBrush br(CreateSolidBrush(col));
-            FillRect(g, &sr, br.get());
-            x += sw;
-        };
-
-        draw_seg(snap_.active_bytes, kColActive);
-        draw_seg(snap_.modified_bytes, kColModified);
-        draw_seg(snap_.standby_bytes, kColStandby);
-    }
-
-    SelectObject(g, font_small_.get());
-    const int leg_y1 = top_card.top + sx(90);
-    const int leg_y2 = top_card.top + sx(108);
-    const int col2_x = top_card.left + sx(216);
-
-    auto draw_legend = [&](int lx, int ly, COLORREF dot, const std::wstring& txt) {
-        RECT d{lx, ly + sx(4), lx + sx(8), ly + sx(12)};
-        gdi::UniqueBrush br(CreateSolidBrush(dot));
-        FillRect(g, &d, br.get());
-        SetTextColor(g, kColMuted);
-        RECT tr{lx + sx(13), ly, lx + sx(200), ly + sx(16)};
-        DrawTextW(g, txt.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    };
-
-    draw_legend(top_card.left + sx(14), leg_y1, kColActive,
-                L"Active: " + MemoryEngine::format_bytes(snap_.active_bytes));
-    draw_legend(col2_x, leg_y1, kColStandby,
-                L"Standby: " + MemoryEngine::format_bytes(snap_.standby_bytes));
-    draw_legend(top_card.left + sx(14), leg_y2, kColModified,
-                L"Modified: " + MemoryEngine::format_bytes(snap_.modified_bytes));
-    draw_legend(col2_x, leg_y2, kColTrack,
-                L"Free+Zero: " + MemoryEngine::format_bytes(snap_.free_zero_bytes));
-
-    SelectObject(g, font_small_.get());
-    SetTextColor(g, kColMuted);
-    RECT sec1{pad, sx(202), w - pad, sx(218)};
-    DrawTextW(g, L"DEEP CLEAN TARGETS", -1, &sec1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    RECT sec2{pad, sx(306), w - pad, sx(322)};
-    DrawTextW(g, L"SMART AUTO-CLEAN", -1, &sec2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    const std::wstring thresh_str = std::format(
-        L"RAM >= {}% | Standby >= {} MB | {}s",
-        config_.auto_ram_percent_threshold,
-        config_.auto_standby_mb_threshold,
-        config_.auto_cooldown_seconds
-    );
-    RECT thresh_rc{pad, sx(356), w - pad - sx(190), sx(380)};
-    DrawTextW(g, thresh_str.c_str(), -1, &thresh_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    for (const auto& item : items_) {
-        const bool hot = (item.id == hovered_id_);
-        if (item.is_window_ctrl) {
-            const COLORREF fill = hot ? (item.is_danger_hover ? kColDanger : kColBtnHover) : kColBg;
-            const COLORREF border = hot ? fill : kColBorder;
-            draw_round_rect(g, item.rect, sx(5), fill, border);
-            SelectObject(g, font_small_.get());
-            SetTextColor(g, hot ? RGB(255, 255, 255) : kColMuted);
-            RECT r = item.rect;
-            DrawTextW(g, item.label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        } else if (item.is_button) {
-            SelectObject(g, (item.id == ControlId::BtnUpdate || item.id == ControlId::BtnOpenIni)
-                                ? font_small_.get()
-                                : font_body_.get());
-            COLORREF fill = item.is_primary ? (hot ? kColAccentHover : kColAccent)
-                                            : (hot ? kColBtnHover : kColBtn);
-            COLORREF border = item.is_primary ? fill : kColBorder;
-            draw_round_rect(g, item.rect, sx(8), fill, border);
-            SetTextColor(g, kColText);
-            RECT r = item.rect;
-            DrawTextW(g, item.label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            Gdiplus::Pen outer_pen(Gdiplus::Color(255, 52, 58, 72), 1.0f);
+            g.DrawRectangle(&outer_pen, 0.5f, 0.5f, rf(w) - 1.0f, rf(h) - 1.0f);
         } else {
-            SelectObject(g, font_body_.get());
-            const int box = sx(15);
-            const int by = item.rect.top + ((item.rect.bottom - item.rect.top) - box) / 2;
-            RECT br{item.rect.left, by, item.rect.left + box, by + box};
-            draw_round_rect(
-                g,
-                br,
-                sx(4),
-                item.checked ? kColAccent : kColCard,
-                (hot || item.checked) ? kColAccent : kColBorder
-            );
-            if (item.checked) {
-                gdi::UniquePen check_pen(CreatePen(PS_SOLID, std::max<int>(2, sx(2)), RGB(255, 255, 255)));
-                HGDIOBJ old_p = SelectObject(g, check_pen.get());
-                MoveToEx(g, br.left + sx(3), br.top + sx(8), nullptr);
-                LineTo(g, br.left + sx(6), br.top + sx(11));
-                LineTo(g, br.left + sx(12), br.top + sx(4));
-                SelectObject(g, old_p);
-            }
-
-            SetTextColor(g, hot ? kColText : RGB(214, 220, 232));
-            RECT tr{br.right + sx(8), item.rect.top, item.rect.right, item.rect.bottom};
-            DrawTextW(g, item.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            // Very light dark veil over Windows 11 Mica to keep foreground contrast crisp on bright wallpapers.
+            Gdiplus::SolidBrush veil(Gdiplus::Color(36, 12, 14, 20));
+            g.FillRectangle(&veil, 0.0f, 0.0f, rf(w), rf(h));
         }
+
+        // Translucent Mica-layered palette.
+        const BYTE card_a = mica_enabled_ ? 168 : 235;
+        const Gdiplus::Color col_card(card_a, 28, 32, 42);
+        const Gdiplus::Color col_card_border(mica_enabled_ ? 34 : 52, 255, 255, 255);
+        const Gdiplus::Color col_text(255, 240, 244, 250);
+        const Gdiplus::Color col_muted(255, 154, 166, 186);
+        const Gdiplus::Color col_accent(255, 64, 150, 255);
+        const Gdiplus::Color col_accent_hover(255, 92, 168, 255);
+        const Gdiplus::Color col_btn(mica_enabled_ ? 175 : 240, 42, 48, 60);
+        const Gdiplus::Color col_btn_hover(mica_enabled_ ? 210 : 255, 56, 64, 80);
+        const Gdiplus::Color col_danger(230, 208, 56, 62);
+        const Gdiplus::Color col_active(255, 68, 152, 255);
+        const Gdiplus::Color col_modified(255, 236, 174, 62);
+        const Gdiplus::Color col_standby(255, 52, 198, 184);
+        const Gdiplus::Color col_track(mica_enabled_ ? 130 : 210, 18, 22, 30);
+        const Gdiplus::Color col_ok(255, 62, 204, 134);
+        const Gdiplus::Color col_warn(255, 236, 174, 62);
+
+        Gdiplus::FontFamily family(L"Segoe UI");
+        const auto pt_to_px = [&](Gdiplus::REAL pt) -> Gdiplus::REAL {
+            return pt * static_cast<Gdiplus::REAL>(dpi_) / 72.0f;
+        };
+
+        Gdiplus::Font font_brand(&family, pt_to_px(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font_gauge(&family, pt_to_px(15.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font_metric(&family, pt_to_px(10.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font_body(&family, pt_to_px(9.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font font_btn(&family, pt_to_px(9.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font font_small(&family, pt_to_px(8.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font font_badge(&family, pt_to_px(7.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+        const int pad = sx(18);
+        const Gdiplus::REAL card_r = rf(sx(12));
+
+        // Top integrated brand bar (logo + name + version + privilege pill).
+        const Gdiplus::REAL logo_sz = rf(sx(24));
+        draw_rambai_logo(g, rf(pad), rf(sx(14)), logo_sz);
+
+        draw_text(
+            g,
+            kAppName,
+            font_brand,
+            Gdiplus::RectF(rf(pad + sx(32)), rf(sx(14)), rf(sx(76)), logo_sz),
+            col_text,
+            Gdiplus::StringAlignmentNear
+        );
+
+        const Gdiplus::RectF ver_rc(rf(pad + sx(98)), rf(sx(17)), rf(sx(48)), rf(sx(18)));
+        draw_rounded_card(g, ver_rc, rf(sx(6)), Gdiplus::Color(110, 44, 52, 68), col_card_border);
+        draw_text(
+            g,
+            std::format(L"v{}", kAppVersionW),
+            font_badge,
+            ver_rc,
+            col_muted,
+            Gdiplus::StringAlignmentCenter
+        );
+
+        const bool ready = engine_.is_elevated() && engine_.has_profile_priv();
+        const Gdiplus::Color badge_col = ready ? col_ok : col_warn;
+        const Gdiplus::RectF priv_rc(rf(pad + sx(152)), rf(sx(17)), rf(sx(56)), rf(sx(18)));
+        draw_rounded_card(
+            g,
+            priv_rc,
+            rf(sx(6)),
+            Gdiplus::Color(36, badge_col.GetR(), badge_col.GetG(), badge_col.GetB()),
+            Gdiplus::Color(150, badge_col.GetR(), badge_col.GetG(), badge_col.GetB())
+        );
+        draw_text(
+            g,
+            ready ? L"ADMIN" : L"LIMITED",
+            font_badge,
+            priv_rc,
+            badge_col,
+            Gdiplus::StringAlignmentCenter
+        );
+
+        // Hero telemetry card.
+        const Gdiplus::RectF hero_card(rf(pad), rf(sx(48)), rf(w - pad * 2), rf(sx(138)));
+        draw_rounded_card(g, hero_card, card_r, col_card, col_card_border);
+
+        // Circular RAM load ring gauge (left of hero card).
+        const Gdiplus::REAL ring_sz = rf(sx(74));
+        const Gdiplus::REAL ring_x = hero_card.X + rf(sx(16));
+        const Gdiplus::REAL ring_y = hero_card.Y + rf(sx(12));
+        const Gdiplus::REAL ring_w = rf(sx(7));
+
+        Gdiplus::Color ring_col = col_accent;
+        if (snap_.memory_load_percent >= 85) {
+            ring_col = Gdiplus::Color(255, 228, 76, 80);
+        } else if (snap_.memory_load_percent >= 70) {
+            ring_col = col_warn;
+        }
+
+        Gdiplus::Pen track_pen(col_track, ring_w);
+        g.DrawEllipse(&track_pen, ring_x, ring_y, ring_sz, ring_sz);
+
+        const Gdiplus::REAL sweep =
+            std::clamp(static_cast<Gdiplus::REAL>(snap_.memory_load_percent), 0.0f, 100.0f) * 3.6f;
+        if (sweep > 0.5f) {
+            Gdiplus::Pen arc_pen(ring_col, ring_w);
+            arc_pen.SetStartCap(Gdiplus::LineCapRound);
+            arc_pen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawArc(&arc_pen, ring_x, ring_y, ring_sz, ring_sz, -90.0f, sweep);
+        }
+
+        draw_text(
+            g,
+            std::format(L"{}%", snap_.memory_load_percent),
+            font_gauge,
+            Gdiplus::RectF(ring_x, ring_y, ring_sz, ring_sz - rf(sx(6))),
+            col_text,
+            Gdiplus::StringAlignmentCenter
+        );
+        draw_text(
+            g,
+            L"RAM",
+            font_badge,
+            Gdiplus::RectF(ring_x, ring_y + rf(sx(44)), ring_sz, rf(sx(14))),
+            col_muted,
+            Gdiplus::StringAlignmentCenter
+        );
+
+        // Physical memory headline & secondary stats (right of gauge).
+        const Gdiplus::REAL info_x = ring_x + ring_sz + rf(sx(18));
+        const Gdiplus::REAL info_w = (hero_card.X + hero_card.Width) - info_x - rf(sx(16));
+
+        const uint64_t used_phys =
+            (snap_.total_phys_bytes >= snap_.avail_phys_bytes)
+                ? (snap_.total_phys_bytes - snap_.avail_phys_bytes)
+                : 0;
+        draw_text(
+            g,
+            std::format(
+                L"{} / {} Used",
+                MemoryEngine::format_bytes(used_phys),
+                MemoryEngine::format_bytes(snap_.total_phys_bytes)
+            ),
+            font_metric,
+            Gdiplus::RectF(info_x, hero_card.Y + rf(sx(14)), info_w, rf(sx(20))),
+            col_text,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            true
+        );
+
+        draw_text(
+            g,
+            std::format(L"Available: {}", MemoryEngine::format_bytes(snap_.avail_phys_bytes)),
+            font_body,
+            Gdiplus::RectF(info_x, hero_card.Y + rf(sx(36)), info_w, rf(sx(18))),
+            col_muted,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            true
+        );
+
+        const std::wstring cache_str = snap_.has_file_cache
+            ? std::format(L"File Cache: {}", MemoryEngine::format_bytes(snap_.file_cache_bytes))
+            : L"File Cache: N/A";
+        draw_text(
+            g,
+            cache_str,
+            font_body,
+            Gdiplus::RectF(info_x, hero_card.Y + rf(sx(54)), info_w, rf(sx(18))),
+            col_muted,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            true
+        );
+
+        // Segmented kernel memory pill bar inside hero card.
+        const Gdiplus::RectF bar_rc(
+            hero_card.X + rf(sx(16)),
+            hero_card.Y + rf(sx(96)),
+            hero_card.Width - rf(sx(32)),
+            rf(sx(10))
+        );
+        Gdiplus::GraphicsPath bar_clip;
+        add_rounded_rect(bar_clip, bar_rc, bar_rc.Height * 0.5f);
+        Gdiplus::SolidBrush bar_bg(col_track);
+        g.FillPath(&bar_bg, &bar_clip);
+
+        if (snap_.total_phys_bytes > 0) {
+            const auto state = g.Save();
+            g.SetClip(&bar_clip);
+            Gdiplus::REAL bx = bar_rc.X;
+            const auto draw_seg = [&](uint64_t bytes, Gdiplus::Color col) {
+                const Gdiplus::REAL seg_w =
+                    static_cast<Gdiplus::REAL>(
+                        (static_cast<double>(bytes) / static_cast<double>(snap_.total_phys_bytes)) *
+                        static_cast<double>(bar_rc.Width)
+                    );
+                const Gdiplus::REAL max_w = std::max(0.0f, (bar_rc.X + bar_rc.Width) - bx);
+                const Gdiplus::REAL sw = std::clamp(seg_w, 0.0f, max_w);
+                if (sw <= 0.25f) {
+                    return;
+                }
+                Gdiplus::SolidBrush sb(col);
+                g.FillRectangle(&sb, bx, bar_rc.Y, sw, bar_rc.Height);
+                bx += sw;
+            };
+            draw_seg(snap_.active_bytes, col_active);
+            draw_seg(snap_.modified_bytes, col_modified);
+            draw_seg(snap_.standby_bytes, col_standby);
+            g.Restore(state);
+        }
+
+        // Single-row compact 4-column kernel legend.
+        const Gdiplus::REAL leg_y = hero_card.Y + rf(sx(113));
+        const Gdiplus::REAL leg_w = (hero_card.Width - rf(sx(32))) / 4.0f;
+        const auto draw_legend = [&](int idx, Gdiplus::Color dot, const std::wstring& txt) {
+            const Gdiplus::REAL lx = hero_card.X + rf(sx(16)) + static_cast<Gdiplus::REAL>(idx) * leg_w;
+            const Gdiplus::REAL dot_sz = rf(sx(7));
+            Gdiplus::SolidBrush db(dot);
+            g.FillEllipse(&db, lx, leg_y + rf(sx(4)), dot_sz, dot_sz);
+            draw_text(
+                g,
+                txt,
+                font_small,
+                Gdiplus::RectF(lx + dot_sz + rf(sx(5)), leg_y, leg_w - dot_sz - rf(sx(6)), rf(sx(16))),
+                col_muted,
+                Gdiplus::StringAlignmentNear,
+                Gdiplus::StringAlignmentCenter,
+                true
+            );
+        };
+
+        draw_legend(0, col_active, L"Act " + MemoryEngine::format_bytes(snap_.active_bytes));
+        draw_legend(1, col_modified, L"Mod " + MemoryEngine::format_bytes(snap_.modified_bytes));
+        draw_legend(2, col_standby, L"Stb " + MemoryEngine::format_bytes(snap_.standby_bytes));
+        draw_legend(3, Gdiplus::Color(255, 86, 98, 118), L"Free " + MemoryEngine::format_bytes(snap_.free_zero_bytes));
+
+        // Deep Clean Targets card.
+        const Gdiplus::RectF deep_card(rf(pad), rf(sx(244)), rf(w - pad * 2), rf(sx(104)));
+        draw_rounded_card(g, deep_card, card_r, col_card, col_card_border);
+        draw_text(
+            g,
+            L"DEEP CLEAN TARGETS",
+            font_badge,
+            Gdiplus::RectF(deep_card.X + rf(sx(14)), deep_card.Y + rf(sx(8)), deep_card.Width - rf(sx(28)), rf(sx(14))),
+            col_muted,
+            Gdiplus::StringAlignmentNear
+        );
+
+        // Smart Auto-Clean card.
+        const Gdiplus::RectF auto_card(rf(pad), rf(sx(356)), rf(w - pad * 2), rf(sx(74)));
+        draw_rounded_card(g, auto_card, card_r, col_card, col_card_border);
+
+        const std::wstring thresh_str = std::format(
+            L"RAM >= {}%  |  Standby >= {} MB  |  {}s",
+            config_.auto_ram_percent_threshold,
+            config_.auto_standby_mb_threshold,
+            config_.auto_cooldown_seconds
+        );
+        draw_text(
+            g,
+            thresh_str,
+            font_small,
+            Gdiplus::RectF(auto_card.X + rf(sx(14)), rf(sx(398)), auto_card.Width - rf(sx(206)), rf(sx(24))),
+            col_muted,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            true
+        );
+
+        // Interactive items (window controls, buttons, checkboxes, toggle switches).
+        for (const auto& item : items_) {
+            const bool hot = (item.id == hovered_id_);
+            const Gdiplus::RectF r = to_rectf(item.rect);
+
+            if (item.kind == ItemKind::WindowControl) {
+                const Gdiplus::Color fill = hot
+                    ? (item.is_danger_hover ? col_danger : col_btn_hover)
+                    : Gdiplus::Color(0, 0, 0, 0);
+                const Gdiplus::Color border = hot ? fill : Gdiplus::Color(0, 0, 0, 0);
+                if (hot) {
+                    draw_rounded_card(g, r, rf(sx(6)), fill, border);
+                }
+                const Gdiplus::Color icon_col = hot ? Gdiplus::Color(255, 255, 255, 255) : col_muted;
+                Gdiplus::Pen p(icon_col, 1.4f);
+                const Gdiplus::REAL cx = r.X + r.Width * 0.5f;
+                const Gdiplus::REAL cy = r.Y + r.Height * 0.5f;
+                const Gdiplus::REAL d = rf(sx(4));
+                if (item.id == ControlId::BtnMinimize) {
+                    g.DrawLine(&p, cx - d, cy, cx + d, cy);
+                } else {
+                    g.DrawLine(&p, cx - d, cy - d, cx + d, cy + d);
+                    g.DrawLine(&p, cx + d, cy - d, cx - d, cy + d);
+                }
+            } else if (item.kind == ItemKind::Button) {
+                const bool compact = (item.id == ControlId::BtnUpdate || item.id == ControlId::BtnOpenIni);
+                const Gdiplus::Color fill = item.is_primary
+                    ? (hot ? col_accent_hover : col_accent)
+                    : (hot ? col_btn_hover : col_btn);
+                const Gdiplus::Color border = item.is_primary
+                    ? Gdiplus::Color(90, 255, 255, 255)
+                    : col_card_border;
+                draw_rounded_card(g, r, rf(sx(compact ? 6 : 9)), fill, border);
+                draw_text(
+                    g,
+                    item.label,
+                    compact ? font_small : font_btn,
+                    r,
+                    col_text,
+                    Gdiplus::StringAlignmentCenter
+                );
+            } else if (item.kind == ItemKind::Checkbox) {
+                const Gdiplus::REAL box = rf(sx(15));
+                const Gdiplus::REAL by = r.Y + (r.Height - box) * 0.5f;
+                const Gdiplus::RectF br(r.X, by, box, box);
+                draw_rounded_card(
+                    g,
+                    br,
+                    rf(sx(4)),
+                    item.checked ? col_accent : Gdiplus::Color(120, 18, 22, 30),
+                    (hot || item.checked) ? col_accent : Gdiplus::Color(90, 255, 255, 255)
+                );
+                if (item.checked) {
+                    Gdiplus::Pen cp(Gdiplus::Color(255, 255, 255, 255), std::max(1.6f, rf(sx(2)) * 0.85f));
+                    cp.SetStartCap(Gdiplus::LineCapRound);
+                    cp.SetEndCap(Gdiplus::LineCapRound);
+                    cp.SetLineJoin(Gdiplus::LineJoinRound);
+                    const Gdiplus::PointF pts[3] = {
+                        {br.X + box * 0.22f, br.Y + box * 0.52f},
+                        {br.X + box * 0.43f, br.Y + box * 0.74f},
+                        {br.X + box * 0.80f, br.Y + box * 0.28f}
+                    };
+                    g.DrawLines(&cp, pts, 3);
+                }
+                draw_text(
+                    g,
+                    item.label,
+                    font_body,
+                    Gdiplus::RectF(br.X + box + rf(sx(9)), r.Y, r.Width - box - rf(sx(9)), r.Height),
+                    hot ? col_text : Gdiplus::Color(255, 218, 225, 236),
+                    Gdiplus::StringAlignmentNear
+                );
+            } else if (item.kind == ItemKind::Toggle) {
+                const Gdiplus::REAL tw = rf(sx(30));
+                const Gdiplus::REAL th = rf(sx(16));
+                const Gdiplus::REAL ty = r.Y + (r.Height - th) * 0.5f;
+                const Gdiplus::RectF tr(r.X, ty, tw, th);
+                draw_rounded_card(
+                    g,
+                    tr,
+                    th * 0.5f,
+                    item.checked ? col_accent : Gdiplus::Color(150, 42, 48, 60),
+                    (hot || item.checked) ? col_accent : Gdiplus::Color(70, 255, 255, 255)
+                );
+                const Gdiplus::REAL knob = th - rf(sx(4));
+                const Gdiplus::REAL kx = item.checked ? (tr.X + tw - knob - rf(sx(2))) : (tr.X + rf(sx(2)));
+                Gdiplus::SolidBrush kb(Gdiplus::Color(255, 245, 248, 252));
+                g.FillEllipse(&kb, kx, tr.Y + rf(sx(2)), knob, knob);
+
+                draw_text(
+                    g,
+                    item.label,
+                    font_body,
+                    Gdiplus::RectF(tr.X + tw + rf(sx(9)), r.Y, r.Width - tw - rf(sx(9)), r.Height),
+                    hot ? col_text : Gdiplus::Color(255, 222, 228, 238),
+                    Gdiplus::StringAlignmentNear
+                );
+            }
+        }
+
+        // Bottom status bar pill.
+        const Gdiplus::RectF foot(rf(pad), rf(sx(438)), rf(w - pad * 2), rf(sx(20)));
+        const Gdiplus::REAL sdot = rf(sx(6));
+        Gdiplus::SolidBrush sdot_brush(status_is_alert_ ? col_warn : col_ok);
+        g.FillEllipse(&sdot_brush, foot.X + rf(sx(2)), foot.Y + (foot.Height - sdot) * 0.5f, sdot, sdot);
+        draw_text(
+            g,
+            status_line_,
+            font_small,
+            Gdiplus::RectF(foot.X + rf(sx(14)), foot.Y, foot.Width - rf(sx(14)), foot.Height),
+            col_muted,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            true
+        );
     }
 
-    RECT foot{pad, sx(390), w - pad, sx(414)};
-    draw_round_rect(g, foot, sx(6), kColCard, kColBorder);
-    SelectObject(g, font_small_.get());
-    SetTextColor(g, kColMuted);
-    RECT foot_txt{foot.left + sx(10), foot.top, foot.right - sx(10), foot.bottom};
-    DrawTextW(g, status_line_.c_str(), -1, &foot_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    SelectObject(g, old_font);
-    BitBlt(hdc, 0, 0, w, h, g, 0, 0, SRCCOPY);
+    BitBlt(hdc, 0, 0, w, h, mem_dc.get(), 0, 0, SRCCOPY);
     SelectObject(mem_dc.get(), old_bmp);
 }
 
@@ -747,13 +1104,19 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
     }
 
     switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wparam == TRUE) {
+                return 0;
+            }
+            break;
+
         case WM_CREATE: {
             {
                 std::lock_guard<std::mutex> lock(update_bridge_->mu);
                 update_bridge_->hwnd = hwnd_;
             }
             msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
-            apply_frameless_chrome();
+            apply_dark_mica_chrome();
             snap_ = engine_.query_snapshot();
             tray_.create(hwnd_, snap_.memory_load_percent, kAppName);
             RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers, config_.hotkey_vk);
@@ -854,7 +1217,6 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 suggested->bottom - suggested->top,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
-            recreate_fonts();
             rebuild_layout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -864,6 +1226,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             std::unique_ptr<UpdateInfo> info(reinterpret_cast<UpdateInfo*>(lparam));
             update_busy_ = false;
             if (info && info->success) {
+                status_is_alert_ = false;
                 if (info->update_available) {
                     pending_update_ = *info;
                     status_line_ = std::format(L"Update {} available. Click Install", info->latest_tag);
@@ -871,6 +1234,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     status_line_ = std::format(L"Up to date ({} v{})", kAppName, kAppVersionW);
                 }
             } else if (!update_silent_check_) {
+                status_is_alert_ = true;
                 status_line_ = L"Update check failed: " + (info ? info->error : L"Unknown error");
             }
             rebuild_layout();
@@ -887,6 +1251,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 DestroyWindow(hwnd_);
                 return 0;
             }
+            status_is_alert_ = true;
             status_line_ = res ? res->message : L"Update failed";
             rebuild_layout();
             if (IsWindowVisible(hwnd_)) {

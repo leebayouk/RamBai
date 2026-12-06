@@ -5,13 +5,45 @@
 #include "version.hpp"
 
 #include <windows.h>
+#include <objidl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cwchar>
 #include <string_view>
 
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+
+#include <gdiplus.h>
+
 namespace {
+
+class GdiplusSession {
+public:
+    GdiplusSession() noexcept {
+        Gdiplus::GdiplusStartupInput input{};
+        ok_ = (Gdiplus::GdiplusStartup(&token_, &input, nullptr) == Gdiplus::Ok);
+    }
+
+    ~GdiplusSession() noexcept {
+        if (ok_) {
+            Gdiplus::GdiplusShutdown(token_);
+        }
+    }
+
+    GdiplusSession(const GdiplusSession&) = delete;
+    GdiplusSession& operator=(const GdiplusSession&) = delete;
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+private:
+    ULONG_PTR token_ = 0;
+    bool ok_ = false;
+};
 
 int run_cli_mode(rambai::MemoryEngine& engine, const rambai::AppConfig& cfg, std::wstring_view arg) {
     rambai::CleanOptions opts{};
@@ -80,22 +112,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    rambai::MainWindow window(engine, cfg, ini_path);
-    if (!window.create(instance, force_minimized)) {
+    GdiplusSession gdiplus;
+    if (!gdiplus.ok()) {
         if (single_instance) {
             CloseHandle(single_instance);
         }
+        MessageBoxW(nullptr, L"Failed to initialize GDI+.", rambai::kAppName, MB_ICONERROR);
         return 1;
     }
 
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    int exit_code = 0;
+    {
+        rambai::MainWindow window(engine, cfg, ini_path);
+        if (!window.create(instance, force_minimized)) {
+            if (single_instance) {
+                CloseHandle(single_instance);
+            }
+            return 1;
+        }
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        exit_code = static_cast<int>(msg.wParam);
     }
 
     if (single_instance) {
         CloseHandle(single_instance);
     }
-    return static_cast<int>(msg.wParam);
+    return exit_code;
 }

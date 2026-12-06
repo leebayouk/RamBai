@@ -1,15 +1,16 @@
 # RamBai
 
-Ultra-light native Win32 C++20 RAM cleaner for Windows 10 and Windows 11 (x64). Frameless dark UI with zero external frameworks, direct NT kernel page-list telemetry, game-safe Standby cleaning, fullscreen-aware auto-clean, embedded auto-updater, and headless CLI switches.
+Ultra-light native Win32 C++20 RAM cleaner for Windows 10 and Windows 11 (x64). Frameless Dark Mica UI with zero external frameworks, direct NT kernel page-list telemetry, game-safe Standby cleaning, fullscreen-aware auto-clean, embedded auto-updater, and headless CLI switches.
 
 ## Features
 
+- **Dark Mica Native UI:** Frameless Windows 11 Dark Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), rounded translucent cards, radial RAM ring gauge, embedded vector logo, Fluent toggle switches, and clean dark fallback on Windows 10.
 - **Kernel Page-List Telemetry:** Reads `SystemMemoryListInformation` and `SystemFileCacheInformationEx` directly from `ntdll.dll` for live Active, Modified, Standby, Free/Zeroed, and File Cache metrics.
 - **Safe Clean (Game-Friendly):** Purges Standby memory and runs Physical Page Combining without evicting active application working sets.
 - **Deep Clean:** Selectable cleanup for Working Sets, System File Cache, Modified Page List, Standby Page List, Physical Page Combining, and Registry Cache.
 - **Smart Auto-Clean:** Triggers on high RAM % or Standby buildup with low Free memory, cooldown hysteresis, and automatic fullscreen pause.
+- **High-Visibility Tray Icon:** Anti-aliased, oversized bold percentage badge in the system tray with dynamic status coloring.
 - **Built-In Auto-Updater:** Checks GitHub Releases over WinHTTP, verifies PE structure and SHA-256 against `SHA256SUMS.txt`, swaps the binary atomically, and relaunches.
-- **Frameless Native UI:** Single x64 binary, drag anywhere, system tray percentage badge, `Ctrl+Alt+R` hotkey, and portable `RamBai.ini`.
 
 ## CLI Usage
 

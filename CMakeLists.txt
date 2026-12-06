@@ -1,6 +1,6 @@
 # Maintainer: leebayouk
 cmake_minimum_required(VERSION 3.24)
-project(RamBai VERSION 1.1.0 LANGUAGES CXX)
+project(RamBai VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ endif()
 target_link_libraries(RamBai PRIVATE
     user32
     gdi32
+    gdiplus
     shell32
     advapi32
     dwmapi

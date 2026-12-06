@@ -42,13 +42,19 @@ private:
         BtnOpenIni
     };
 
+    enum class ItemKind : uint8_t {
+        Button,
+        Checkbox,
+        Toggle,
+        WindowControl
+    };
+
     struct UiItem {
         ControlId id = ControlId::None;
         RECT rect{};
         std::wstring label;
-        bool is_button = false;
+        ItemKind kind = ItemKind::Button;
         bool is_primary = false;
-        bool is_window_ctrl = false;
         bool is_danger_hover = false;
         bool checked = false;
     };
@@ -61,8 +67,7 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam);
 
-    void apply_frameless_chrome() const;
-    void recreate_fonts();
+    void apply_dark_mica_chrome();
     void rebuild_layout();
     void refresh_telemetry();
     void evaluate_auto_clean();
@@ -81,10 +86,12 @@ private:
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
     UINT msg_taskbar_created_ = 0;
+    bool mica_enabled_ = false;
 
     MemorySnapshot snap_{};
     TrayIcon tray_{};
     std::wstring status_line_;
+    bool status_is_alert_ = false;
     std::chrono::steady_clock::time_point last_auto_clean_{};
     bool has_auto_cleaned_once_ = false;
 
@@ -97,10 +104,6 @@ private:
     ControlId hovered_id_ = ControlId::None;
     ControlId pressed_id_ = ControlId::None;
     bool mouse_tracked_ = false;
-
-    gdi::UniqueFont font_big_{};
-    gdi::UniqueFont font_body_{};
-    gdi::UniqueFont font_small_{};
 };
 
 }  // namespace rambai
