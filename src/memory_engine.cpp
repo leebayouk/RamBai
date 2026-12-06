@@ -17,14 +17,28 @@ class UniqueHandle {
 public:
     UniqueHandle() noexcept = default;
     explicit UniqueHandle(HANDLE h) noexcept : handle_(h) {}
-    ~UniqueHandle() noexcept {
-        if (handle_ && handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(handle_);
-        }
-    }
+    ~UniqueHandle() noexcept { reset(); }
 
     UniqueHandle(const UniqueHandle&) = delete;
     UniqueHandle& operator=(const UniqueHandle&) = delete;
+
+    UniqueHandle(UniqueHandle&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
+        if (this != &other) {
+            reset(other.handle_);
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    void reset(HANDLE h = nullptr) noexcept {
+        if (handle_ && handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+        }
+        handle_ = h;
+    }
 
     [[nodiscard]] HANDLE get() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE; }
