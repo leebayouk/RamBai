@@ -1,6 +1,6 @@
 # Maintainer: leebayouk
 cmake_minimum_required(VERSION 3.24)
-project(RamBai VERSION 1.3.0 LANGUAGES CXX)
+project(RamBai VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ add_executable(RamBai WIN32
     src/main.cpp
     src/memory_engine.cpp
     src/config.cpp
+    src/startup_task.cpp
     src/updater.cpp
     src/tray_icon.cpp
     src/main_window.cpp
@@ -45,10 +46,12 @@ target_link_libraries(RamBai PRIVATE
     d2d1
     dwrite
     ole32
+    oleaut32
     shell32
     advapi32
     dwmapi
     psapi
     winhttp
     bcrypt
+    taskschd
 )

@@ -19,9 +19,11 @@ enum TrayCommand : UINT {
     kCmdSafeClean = 1002,
     kCmdDeepClean = 1003,
     kCmdToggleAuto = 1004,
-    kCmdCheckUpdate = 1005,
-    kCmdOpenIni = 1006,
-    kCmdExit = 1007
+    kCmdToggleLowPrioStandby = 1005,
+    kCmdOpenSettings = 1006,
+    kCmdCheckUpdate = 1007,
+    kCmdOpenIni = 1008,
+    kCmdExit = 1009
 };
 
 class TrayIcon {
@@ -35,10 +37,12 @@ public:
     );
     void destroy() noexcept;
     void update(uint32_t percent, const std::wstring& tooltip);
+    void refresh_icon();
     void show_context_menu(
         HWND owner,
         bool window_visible,
         bool auto_enabled,
+        bool low_priority_standby_only,
         const std::wstring& update_label
     ) const;
 

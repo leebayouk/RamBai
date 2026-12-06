@@ -34,9 +34,9 @@ private:
 int run_cli_mode(rambai::MemoryEngine& engine, const rambai::AppConfig& cfg, std::wstring_view arg) {
     rambai::CleanOptions opts{};
     if (arg == L"--clean-standby") {
-        opts = rambai::MemoryEngine::standby_only_preset();
+        opts = rambai::MemoryEngine::standby_only_preset(cfg.deep_clean.low_priority_standby_only);
     } else if (arg == L"--clean-safe") {
-        opts = rambai::MemoryEngine::safe_preset();
+        opts = rambai::MemoryEngine::safe_preset(cfg.deep_clean.low_priority_standby_only);
     } else if (arg == L"--clean-deep") {
         opts = cfg.deep_clean;
     } else {
@@ -88,7 +88,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         force_minimized = true;
     }
 
-    HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
+    HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\RamBai_SingleInstance_Mutex");
     if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
             ShowWindow(existing, SW_SHOW);

@@ -5,10 +5,10 @@
 namespace rambai {
 
 inline constexpr uint16_t kVersionMajor = 1;
-inline constexpr uint16_t kVersionMinor = 3;
+inline constexpr uint16_t kVersionMinor = 4;
 inline constexpr uint16_t kVersionPatch = 0;
 
 inline constexpr wchar_t kAppName[] = L"RamBai";
-inline constexpr wchar_t kAppVersionW[] = L"1.3.0";
+inline constexpr wchar_t kAppVersionW[] = L"1.4.0";
 
 }  // namespace rambai

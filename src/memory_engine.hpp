@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rambai {
@@ -26,6 +27,12 @@ struct MemorySnapshot {
     uint64_t file_cache_bytes = 0;
 };
 
+struct ProcessMemoryEntry {
+    DWORD pid = 0;
+    std::wstring name;
+    uint64_t working_set_bytes = 0;
+};
+
 struct CleanOptions {
     bool working_sets = true;
     bool system_file_cache = true;
@@ -34,6 +41,7 @@ struct CleanOptions {
     bool low_priority_standby_only = false;
     bool combine_pages = true;
     bool registry_cache = true;
+    std::vector<std::wstring> excluded_processes;
 };
 
 struct StepOutcome {
@@ -46,10 +54,13 @@ struct StepOutcome {
 struct CleanReport {
     int64_t avail_delta_bytes = 0;
     int64_t standby_delta_bytes = 0;
+    int64_t free_delta_bytes = 0;
     uint64_t combined_bytes = 0;
     uint32_t elapsed_ms = 0;
     uint32_t steps_succeeded = 0;
     uint32_t steps_failed = 0;
+    uint32_t processes_trimmed = 0;
+    uint32_t processes_skipped = 0;
     std::vector<StepOutcome> steps;
 };
 
@@ -60,14 +71,18 @@ public:
     [[nodiscard]] bool is_elevated() const noexcept { return elevated_; }
     [[nodiscard]] bool has_profile_priv() const noexcept { return has_profile_priv_; }
     [[nodiscard]] bool has_quota_priv() const noexcept { return has_quota_priv_; }
+    [[nodiscard]] bool has_debug_priv() const noexcept { return has_debug_priv_; }
     [[nodiscard]] uint64_t page_size() const noexcept { return page_size_; }
 
     [[nodiscard]] MemorySnapshot query_snapshot() const noexcept;
     [[nodiscard]] CleanReport run_clean(const CleanOptions& options) const;
+    [[nodiscard]] std::vector<ProcessMemoryEntry> query_top_processes(size_t max_count) const;
+    [[nodiscard]] bool trim_process(DWORD pid, int64_t* reclaimed_bytes_out = nullptr) const noexcept;
 
-    static CleanOptions safe_preset() noexcept;
-    static CleanOptions standby_only_preset() noexcept;
+    static CleanOptions safe_preset(bool low_priority_standby_only = false) noexcept;
+    static CleanOptions standby_only_preset(bool low_priority_standby_only = false) noexcept;
     static bool is_fullscreen_app_active() noexcept;
+    static std::wstring to_lower_copy(std::wstring_view text);
     static std::wstring format_bytes(uint64_t bytes);
     static std::wstring format_signed_mb(int64_t delta_bytes);
 
@@ -77,6 +92,7 @@ private:
     bool elevated_ = false;
     bool has_profile_priv_ = false;
     bool has_quota_priv_ = false;
+    bool has_debug_priv_ = false;
 };
 
 }  // namespace rambai

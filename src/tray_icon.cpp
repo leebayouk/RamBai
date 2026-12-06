@@ -224,10 +224,21 @@ void TrayIcon::update(uint32_t percent, const std::wstring& tooltip) {
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
+void TrayIcon::refresh_icon() {
+    if (!added_ || last_percent_ > 100) {
+        return;
+    }
+    current_icon_.reset(render_percent_icon(last_percent_));
+    nid_.hIcon = current_icon_.get();
+    nid_.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
 void TrayIcon::show_context_menu(
     HWND owner,
     bool window_visible,
     bool auto_enabled,
+    bool low_priority_standby_only,
     const std::wstring& update_label
 ) const {
     HMENU menu = CreatePopupMenu();
@@ -246,6 +257,13 @@ void TrayIcon::show_context_menu(
         kCmdToggleAuto,
         L"Smart Auto-Clean"
     );
+    AppendMenuW(
+        menu,
+        MF_STRING | (low_priority_standby_only ? MF_CHECKED : MF_UNCHECKED),
+        kCmdToggleLowPrioStandby,
+        L"Purge Low-Priority Standby Only"
+    );
+    AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"Settings");
     AppendMenuW(menu, MF_STRING, kCmdCheckUpdate, update_label.c_str());
     AppendMenuW(menu, MF_STRING, kCmdOpenIni, L"Edit Configuration File");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
