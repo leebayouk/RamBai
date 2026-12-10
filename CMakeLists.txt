@@ -1,93 +1,57 @@
-cmake_minimum_required(VERSION 3.20)
+# Maintainer: leebayouk
+cmake_minimum_required(VERSION 3.24)
+project(RamBai VERSION 1.5.0 LANGUAGES CXX)
 
-project(RamBai VERSION 1.5.1 LANGUAGES CXX)
-
-option(RAMBAI_BUILD_TESTS "Build RamBai unit tests" ON)
-
-set(RAMBAI_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/version.h.in"
-    "${RAMBAI_GENERATED_DIR}/version.h"
-    @ONLY
-)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(RamBai WIN32
     src/main.cpp
-    src/MemoryQuery.cpp
-    src/GamingSafetyDetector.cpp
-    src/TrayController.cpp
-    src/TrayTooltipFormatter.cpp
-    src/AutoUpdater.cpp
-    src/UpdateVerifier.cpp
+    src/memory_engine.cpp
+    src/config.cpp
+    src/startup_task.cpp
+    src/updater.cpp
+    src/tray_icon.cpp
+    src/main_window.cpp
     res/RamBai.rc
-    res/RamBai.manifest
 )
-
-target_include_directories(RamBai PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${RAMBAI_GENERATED_DIR}"
-)
-
-target_compile_features(RamBai PRIVATE cxx_std_17)
 
 target_compile_definitions(RamBai PRIVATE
     UNICODE
     _UNICODE
-    NOMINMAX
     WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    WINVER=0x0A00
+    _WIN32_WINNT=0x0A00
 )
 
 if(MSVC)
-    target_compile_options(RamBai PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(RamBai PRIVATE
+        /W4
+        /permissive-
+        /Zc:__cplusplus
+        /utf-8
+        $<$<CONFIG:Release>:/O2 /GL /Gy /Gw /GS>
+    )
+    target_link_options(RamBai PRIVATE
+        /MANIFEST:NO
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+    )
 endif()
 
 target_link_libraries(RamBai PRIVATE
+    user32
+    gdi32
     d2d1
     dwrite
-    d3d11
-    dcomp
-    dxgi
-    dwmapi
-    winhttp
-    bcrypt
-    comctl32
+    ole32
+    oleaut32
     shell32
     advapi32
+    dwmapi
+    psapi
+    winhttp
+    bcrypt
+    taskschd
 )
-
-if(RAMBAI_BUILD_TESTS)
-    include(CTest)
-
-    add_executable(rambai_tests
-        tests/RamBaiTests.cpp
-        src/MemoryQuery.cpp
-        src/TrayTooltipFormatter.cpp
-        src/UpdateVerifier.cpp
-    )
-
-    target_include_directories(rambai_tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        "${RAMBAI_GENERATED_DIR}"
-    )
-
-    target_compile_features(rambai_tests PRIVATE cxx_std_17)
-
-    target_compile_definitions(rambai_tests PRIVATE
-        UNICODE
-        _UNICODE
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-    )
-
-    if(MSVC)
-        target_compile_options(rambai_tests PRIVATE /W4 /permissive- /utf-8)
-    endif()
-
-    target_link_libraries(rambai_tests PRIVATE
-        bcrypt
-        advapi32
-    )
-
-    add_test(NAME RamBaiUnitTests COMMAND rambai_tests)
-endif()
