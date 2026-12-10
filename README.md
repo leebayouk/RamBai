@@ -21,7 +21,6 @@
 
 **RamBai** is a native C++20 Win32 utility built for Windows 10 and Windows 11 (x64) that keeps memory responsive without background bloat. It renders directly with Direct2D and DirectWrite over a Windows 11 Dark Mica backdrop, reads live kernel page lists from `ntdll.dll`, and idles with zero unnecessary polling when minimized to the system tray.
 
-Created by **leebayouk** and **Gemini**.
 
 ---
 
