@@ -114,6 +114,7 @@ void TestConfigLoadSaveRoundTrip() {
 
     std::ifstream raw(roundTripGuard.path, std::ios::binary);
     const std::string content((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
+    raw.close();
     CHECK(content.find("[General]") != std::string::npos);
     CHECK(content.find("auto_clean_interval=300") != std::string::npos);
 
