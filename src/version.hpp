@@ -9,6 +9,6 @@ inline constexpr uint16_t kVersionMinor = 5;
 inline constexpr uint16_t kVersionPatch = 0;
 
 inline constexpr wchar_t kAppName[] = L"RamBai";
-inline constexpr wchar_t kAppVersionW[] = L"1.5.0";
+inline constexpr wchar_t kAppVersionW[] = L"1.5.2";
 
 }  // namespace rambai
