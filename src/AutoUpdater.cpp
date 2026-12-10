@@ -52,7 +52,7 @@ struct SemVer {
 bool ParseSemVer(const std::string& raw, SemVer& out) {
     const char* p = raw.c_str();
     if (*p == 'v' || *p == 'V') ++p;
-    return std::sscanf(p, "%d.%d.%d", &out.major, &out.minor, &out.patch) == 3;
+    return sscanf_s(p, "%d.%d.%d", &out.major, &out.minor, &out.patch) == 3;
 }
 
 bool IsNewerVersion(const std::string& latest, const std::string& current) {

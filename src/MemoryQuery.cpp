@@ -64,7 +64,7 @@ bool EnableMemoryListPrivilege() {
 
     LUID luid{};
     bool enabled = false;
-    if (LookupPrivilegeValueW(nullptr, SE_PROFILE_SINGLE_PROCESS_NAME, &luid)) {
+    if (LookupPrivilegeValueW(nullptr, SE_PROF_SINGLE_PROCESS_NAME, &luid)) {
         TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
