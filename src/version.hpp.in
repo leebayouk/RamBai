@@ -1,0 +1,14 @@
+#pragma once
+
+#include <cstdint>
+
+namespace rambai {
+
+inline constexpr uint16_t kVersionMajor = @PROJECT_VERSION_MAJOR@;
+inline constexpr uint16_t kVersionMinor = @PROJECT_VERSION_MINOR@;
+inline constexpr uint16_t kVersionPatch = @PROJECT_VERSION_PATCH@;
+
+inline constexpr wchar_t kAppName[] = L"RamBai";
+inline constexpr wchar_t kAppVersionW[] = L"@PROJECT_VERSION@";
+
+} // namespace rambai
