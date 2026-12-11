@@ -1,10 +1,24 @@
 # Maintainer: leebayouk
 cmake_minimum_required(VERSION 3.24)
-project(RamBai VERSION 1.5.3 LANGUAGES CXX)
+project(RamBai VERSION 1.5.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(RAMBAI_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/version.hpp.in"
+    "${RAMBAI_GENERATED_DIR}/version.hpp"
+    @ONLY
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/res/version_info.rc.in")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/res/version_info.rc.in"
+        "${RAMBAI_GENERATED_DIR}/version_info.rc"
+        @ONLY
+    )
+endif()
 
 add_executable(RamBai WIN32
     src/main.cpp
@@ -15,6 +29,11 @@ add_executable(RamBai WIN32
     src/tray_icon.cpp
     src/main_window.cpp
     res/RamBai.rc
+)
+
+target_include_directories(RamBai PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${RAMBAI_GENERATED_DIR}"
 )
 
 target_compile_definitions(RamBai PRIVATE

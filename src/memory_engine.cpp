@@ -4,9 +4,11 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cwctype>
 #include <format>
+#include <thread>
 #include <unordered_set>
 
 namespace rambai {
@@ -199,26 +201,37 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         record_step(name, st);
     };
 
+    // Run independent cache flushes concurrently while working sets trim.
+    nt::NtStatus reg_status = 0;
+    nt::NtStatus fc_status = 0;
+    std::jthread reg_thread;
+    std::jthread fc_thread;
+
     if (options.registry_cache) {
-        const auto st = api_.set_sys_info(
-            nt::SystemInformationClass::SystemRegistryReconciliationInformation,
-            nullptr,
-            0
-        );
-        record_step(L"Registry Cache", st);
+        reg_thread = std::jthread([&]() {
+            reg_status = api_.set_sys_info(
+                nt::SystemInformationClass::SystemRegistryReconciliationInformation,
+                nullptr,
+                0
+            );
+        });
     }
 
     if (options.system_file_cache) {
-        nt::SystemFileCacheInformation sfci{};
-        sfci.minimum_working_set = MAXSIZE_T;
-        sfci.maximum_working_set = MAXSIZE_T;
-        const auto st = api_.set_sys_info(
-            nt::SystemInformationClass::SystemFileCacheInformationEx,
-            &sfci,
-            sizeof(sfci)
-        );
-        record_step(L"System File Cache", st);
+        fc_thread = std::jthread([&]() {
+            nt::SystemFileCacheInformation sfci{};
+            sfci.minimum_working_set = MAXSIZE_T;
+            sfci.maximum_working_set = MAXSIZE_T;
+            fc_status = api_.set_sys_info(
+                nt::SystemInformationClass::SystemFileCacheInformationEx,
+                &sfci,
+                sizeof(sfci)
+            );
+        });
     }
+
+    bool ws_filtered = false;
+    nt::NtStatus ws_status = 0;
 
     if (options.working_sets) {
         std::unordered_set<std::wstring> excluded;
@@ -237,34 +250,97 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         }
 
         if (excluded.empty()) {
-            exec_mem_list_cmd(L"Working Sets", nt::SystemMemoryListCommand::MemoryEmptyWorkingSets);
+            auto command = nt::SystemMemoryListCommand::MemoryEmptyWorkingSets;
+            ws_status = api_.set_sys_info(
+                nt::SystemInformationClass::SystemMemoryListInformation,
+                &command,
+                sizeof(command)
+            );
         } else {
+            ws_filtered = true;
             const DWORD self_pid = GetCurrentProcessId();
             const auto pids = enumerate_pids();
-            for (DWORD pid : pids) {
-                if (pid == 0 || pid == 4 || pid == self_pid) {
-                    continue;
+            const size_t total_pids = pids.size();
+
+            std::atomic<size_t> next_idx{0};
+            std::atomic<size_t> trimmed{0};
+            std::atomic<size_t> skipped{0};
+
+            auto trim_worker = [&]() {
+                wchar_t path_buf[MAX_PATH * 2]{};
+                std::wstring lower_name;
+                lower_name.reserve(64);
+
+                for (;;) {
+                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= total_pids) {
+                        break;
+                    }
+                    const DWORD pid = pids[idx];
+                    if (pid == 0 || pid == 4 || pid == self_pid) {
+                        continue;
+                    }
+                    UniqueHandle proc(
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid)
+                    );
+                    if (!proc) {
+                        continue;
+                    }
+                    DWORD len = static_cast<DWORD>(std::size(path_buf));
+                    if (!QueryFullProcessImageNameW(proc.get(), 0, path_buf, &len) || len == 0) {
+                        continue;
+                    }
+                    std::wstring_view name(path_buf, len);
+                    const size_t sep = name.find_last_of(L"\\/");
+                    if (sep != std::wstring_view::npos && sep + 1 < name.size()) {
+                        name.remove_prefix(sep + 1);
+                    }
+                    lower_name.clear();
+                    for (wchar_t ch : name) {
+                        lower_name.push_back(static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch))));
+                    }
+                    if (excluded.contains(lower_name)) {
+                        skipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (EmptyWorkingSet(proc.get())) {
+                        trimmed.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
-                UniqueHandle proc(
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid)
-                );
-                if (!proc) {
-                    continue;
-                }
-                const std::wstring base = query_process_basename(proc.get());
-                if (base.empty()) {
-                    continue;
-                }
-                if (excluded.contains(to_lower_copy(base))) {
-                    ++report.processes_skipped;
-                    continue;
-                }
-                if (EmptyWorkingSet(proc.get())) {
-                    ++report.processes_trimmed;
+            };
+
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const size_t worker_count = (total_pids < 16)
+                ? 1
+                : std::min<size_t>(total_pids, std::clamp<size_t>(hw ? hw : 4, 2, 8));
+
+            if (worker_count <= 1) {
+                trim_worker();
+            } else {
+                std::vector<std::jthread> workers;
+                workers.reserve(worker_count);
+                for (size_t i = 0; i < worker_count; ++i) {
+                    workers.emplace_back(trim_worker);
                 }
             }
-            record_step(L"Working Sets (Filtered)", 0);
+
+            report.processes_skipped +=
+                static_cast<decltype(report.processes_skipped)>(skipped.load(std::memory_order_relaxed));
+            report.processes_trimmed +=
+                static_cast<decltype(report.processes_trimmed)>(trimmed.load(std::memory_order_relaxed));
         }
+    }
+
+    if (reg_thread.joinable()) {
+        reg_thread.join();
+        record_step(L"Registry Cache", reg_status);
+    }
+    if (fc_thread.joinable()) {
+        fc_thread.join();
+        record_step(L"System File Cache", fc_status);
+    }
+    if (options.working_sets) {
+        record_step(ws_filtered ? L"Working Sets (Filtered)" : L"Working Sets", ws_status);
     }
 
     if (options.modified_list) {
