@@ -24,7 +24,7 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"RamBaiMainWindowClass";
 constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerAnimId = 2;
-constexpr UINT kAnimIntervalMs = 16;
+constexpr UINT kAnimIntervalMs = 10;
 constexpr int kHotkeyId = 1;
 constexpr size_t kMaxHistorySamples = 60;
 constexpr size_t kMaxTopProcesses = 3;
@@ -847,10 +847,10 @@ void MainWindow::step_animations() {
         target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
     }
 
-    any_active |= damp_towards(anim_load_percent_, target_load, 10.5f, dt, 0.05f);
-    any_active |= damp_towards(anim_active_ratio_, target_active, 11.0f, dt, 0.0005f);
-    any_active |= damp_towards(anim_modified_ratio_, target_mod, 11.0f, dt, 0.0005f);
-    any_active |= damp_towards(anim_standby_ratio_, target_standby, 11.0f, dt, 0.0005f);
+    any_active |= damp_towards(anim_load_percent_, target_load, 8.5f, dt, 0.05f);
+    any_active |= damp_towards(anim_active_ratio_, target_active, 9.0f, dt, 0.0005f);
+    any_active |= damp_towards(anim_modified_ratio_, target_mod, 9.0f, dt, 0.0005f);
+    any_active |= damp_towards(anim_standby_ratio_, target_standby, 9.0f, dt, 0.0005f);
 
     for (const auto& item : items_) {
         const int key = static_cast<int>(item.id);
@@ -858,16 +858,16 @@ void MainWindow::step_animations() {
         const float press_target = (item.id == pressed_id_) ? 1.0f : 0.0f;
 
         float& h_val = hover_anim_[key];
-        any_active |= damp_towards(h_val, hover_target, 18.0f, dt, 0.005f);
+        any_active |= damp_towards(h_val, hover_target, 22.0f, dt, 0.005f);
 
         float& p_val = press_anim_[key];
-        any_active |= damp_towards(p_val, press_target, 24.0f, dt, 0.005f);
+        any_active |= damp_towards(p_val, press_target, 30.0f, dt, 0.005f);
 
         if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
             auto [it, inserted] = toggle_anim_.try_emplace(key, item.checked ? 1.0f : 0.0f);
             if (!inserted) {
                 const float t_target = item.checked ? 1.0f : 0.0f;
-                any_active |= damp_towards(it->second, t_target, 18.0f, dt, 0.005f);
+                any_active |= damp_towards(it->second, t_target, 20.0f, dt, 0.005f);
             }
         }
     }
@@ -2984,6 +2984,15 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             }
             return 0;
 
+        case WM_NCACTIVATE:
+            if (IsIconic(hwnd_)) {
+                break;
+            }
+            return DefWindowProcW(hwnd_, msg, wparam, -1);
+
+        case WM_NCPAINT:
+            return 0;
+
         case WM_ACTIVATE:
             if (LOWORD(wparam) == WA_INACTIVE) {
                 const bool had_state = (hovered_id_ != ControlId::None || pressed_id_ != ControlId::None);
@@ -2995,7 +3004,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             }
-            return 0;
+            break;
 
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
