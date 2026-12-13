@@ -905,7 +905,10 @@ void MainWindow::switch_view(ViewMode next_view) {
 void MainWindow::rebuild_layout() {
     items_.clear();
 
-    const int w = sx(kLogicalWidth);
+    RECT client{};
+    const int w = (hwnd_ && GetClientRect(hwnd_, &client) && client.right > client.left)
+        ? static_cast<int>(client.right - client.left)
+        : sx(kLogicalWidth);
     const int pad = sx(20);
     const int full_w = w - pad * 2;
     const int gap = sx(12);
@@ -922,8 +925,8 @@ void MainWindow::rebuild_layout() {
         view_ == ViewMode::About
     });
 
-    // Frameless window controls + Settings toggle (top-right, aligned on y=22..50).
-    const int ctrl_y = sx(22);
+    // Frameless window controls + Settings toggle (top-right, centered on logo y=37).
+    const int ctrl_y = sx(23);
     const int ctrl_h = sx(28);
     const int ctrl_w = sx(30);
     const int set_w = sx(66);
@@ -1637,11 +1640,21 @@ void MainWindow::handle_click(ControlId id) {
             return;
         }
         case ControlId::BtnMinimize:
+            hovered_id_ = ControlId::None;
+            pressed_id_ = ControlId::None;
+            mouse_tracked_ = false;
+            hover_anim_.clear();
+            press_anim_.clear();
             stop_anim_timer();
             ShowWindow(hwnd_, SW_MINIMIZE);
             break;
         case ControlId::BtnClose:
             if (config_.minimize_on_close) {
+                hovered_id_ = ControlId::None;
+                pressed_id_ = ControlId::None;
+                mouse_tracked_ = false;
+                hover_anim_.clear();
+                press_anim_.clear();
                 stop_anim_timer();
                 ShowWindow(hwnd_, SW_HIDE);
                 trim_self_working_set();
@@ -1979,16 +1992,16 @@ void MainWindow::paint(HDC hdc) {
             DWRITE_TEXT_ALIGNMENT_LEADING
         );
 
-        // Privilege capsule pill (aligned flush with Settings and window controls).
+        // Privilege capsule pill (same 28px height and y=23..51 band as Settings and window controls).
         const bool ready = engine_.is_elevated() && engine_.has_profile_priv();
         const D2D1_COLOR_F badge_col = ready ? col_ok : col_warn;
-        const int priv_r_x = w - pad - sx(148);
+        const int priv_r_x = w - pad - sx(30) * 2 - sx(6) - sx(8) - sx(66) - sx(8);
         const int priv_l_x = priv_r_x - sx(98);
         const D2D1_RECT_F priv_rc = D2D1::RectF(
             rf(priv_l_x),
             rf(sx(23)),
             rf(priv_r_x),
-            rf(sx(49))
+            rf(sx(51))
         );
         fill_box(
             dc_rt_.Get(),
@@ -2967,6 +2980,19 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 pressed_id_ = ControlId::None;
                 ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wparam) == WA_INACTIVE) {
+                const bool had_state = (hovered_id_ != ControlId::None || pressed_id_ != ControlId::None);
+                hovered_id_ = ControlId::None;
+                pressed_id_ = ControlId::None;
+                mouse_tracked_ = false;
+                if (had_state) {
+                    ensure_anim_timer();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return 0;
 
