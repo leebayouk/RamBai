@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace rambai {
@@ -23,6 +24,7 @@ namespace rambai {
 class MainWindow {
 public:
     MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini_path);
+    ~MainWindow();
 
     bool create(HINSTANCE instance, bool start_minimized);
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
@@ -107,6 +109,27 @@ private:
         bool checked = false;
     };
 
+    struct TextFormatKey {
+        int px_tenths = 0;
+        int weight = 0;
+        int h_align = 0;
+        int v_align = 0;
+        bool wrap = false;
+
+        bool operator==(const TextFormatKey&) const noexcept = default;
+    };
+
+    struct TextFormatKeyHash {
+        size_t operator()(const TextFormatKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.px_tenths);
+            h = h * 31u + static_cast<size_t>(k.weight);
+            h = h * 31u + static_cast<size_t>(k.h_align);
+            h = h * 31u + static_cast<size_t>(k.v_align);
+            h = h * 31u + (k.wrap ? 1u : 0u);
+            return h;
+        }
+    };
+
     struct UpdateBridge {
         std::mutex mu;
         HWND hwnd = nullptr;
@@ -117,13 +140,47 @@ private:
 
     bool init_d2d();
     void ensure_render_target();
+    void ensure_backbuffer(HDC ref_dc, int w, int h);
+    void release_backbuffer() noexcept;
     void apply_dark_mica_chrome();
+    void update_window_region(int w, int h);
     void refresh_accent_color() noexcept;
     void rebuild_layout();
     void switch_view(ViewMode next_view);
     void refresh_telemetry();
     void refresh_top_processes();
     void evaluate_auto_clean();
+    void sync_animation_targets(bool snap_immediately);
+    void ensure_anim_timer();
+    void stop_anim_timer() noexcept;
+    void step_animations();
+    [[nodiscard]] float get_anim_value(const std::unordered_map<int, float>& map, ControlId id, float fallback) const noexcept;
+    IDWriteTextFormat* get_text_format(
+        float font_px,
+        DWRITE_FONT_WEIGHT weight,
+        DWRITE_TEXT_ALIGNMENT h_align,
+        DWRITE_PARAGRAPH_ALIGNMENT v_align,
+        bool wrap
+    );
+    void draw_text(
+        ID2D1RenderTarget* rt,
+        const std::wstring& text,
+        float font_px,
+        DWRITE_FONT_WEIGHT weight,
+        D2D1_RECT_F rect,
+        D2D1_COLOR_F color,
+        DWRITE_TEXT_ALIGNMENT h_align,
+        DWRITE_PARAGRAPH_ALIGNMENT v_align = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        bool wrap = false
+    );
+    void fill_box(
+        ID2D1RenderTarget* rt,
+        D2D1_RECT_F rect,
+        float radius,
+        D2D1_COLOR_F fill,
+        D2D1_COLOR_F border,
+        float border_w = 1.0f
+    );
     [[nodiscard]] std::wstring make_tray_tooltip() const;
     [[nodiscard]] CleanOptions make_safe_options() const noexcept;
     void execute_clean(const CleanOptions& opts, const wchar_t* tag);
@@ -150,6 +207,7 @@ private:
     UINT dpi_ = 96;
     UINT msg_taskbar_created_ = 0;
     bool mica_enabled_ = false;
+    bool dwm_rounded_ = false;
     ViewMode view_ = ViewMode::Dashboard;
     bool startup_enabled_ = false;
     bool capturing_hotkey_ = false;
@@ -160,14 +218,36 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dc_rt_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solid_brush_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
+    std::unordered_map<TextFormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>, TextFormatKeyHash> text_formats_;
     std::wstring ui_font_family_ = L"Segoe UI";
+
+    HDC back_dc_ = nullptr;
+    HBITMAP back_bmp_ = nullptr;
+    HGDIOBJ back_old_bmp_ = nullptr;
+    void* back_bits_ = nullptr;
+    int back_w_ = 0;
+    int back_h_ = 0;
 
     MemorySnapshot snap_{};
     std::deque<uint32_t> load_history_;
     std::vector<ProcessMemoryEntry> top_processes_;
     uint64_t session_reclaimed_bytes_ = 0;
     uint32_t session_clean_count_ = 0;
+
+    // Smooth animation state (QPC delta-time damped, auto-stops when settled).
+    bool anim_timer_active_ = false;
+    bool anim_initialized_ = false;
+    LARGE_INTEGER qpc_freq_{};
+    LARGE_INTEGER last_anim_qpc_{};
+    float anim_load_percent_ = 0.0f;
+    float anim_active_ratio_ = 0.0f;
+    float anim_modified_ratio_ = 0.0f;
+    float anim_standby_ratio_ = 0.0f;
+    std::unordered_map<int, float> hover_anim_;
+    std::unordered_map<int, float> press_anim_;
+    std::unordered_map<int, float> toggle_anim_;
 
     TrayIcon tray_{};
     std::wstring status_line_;

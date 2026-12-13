@@ -23,6 +23,8 @@ namespace {
 
 constexpr wchar_t kWindowClassName[] = L"RamBaiMainWindowClass";
 constexpr UINT_PTR kTimerRefreshId = 1;
+constexpr UINT_PTR kTimerAnimId = 2;
+constexpr UINT kAnimIntervalMs = 16;
 constexpr int kHotkeyId = 1;
 constexpr size_t kMaxHistorySamples = 60;
 constexpr size_t kMaxTopProcesses = 3;
@@ -55,44 +57,56 @@ D2D1_COLOR_F rgba(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) noexcept {
     );
 }
 
+D2D1_COLOR_F lerp_color(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) noexcept {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return D2D1::ColorF(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t
+    );
+}
+
+D2D1_COLOR_F scale_rgb(D2D1_COLOR_F c, float factor) noexcept {
+    return D2D1::ColorF(
+        std::clamp(c.r * factor, 0.0f, 1.0f),
+        std::clamp(c.g * factor, 0.0f, 1.0f),
+        std::clamp(c.b * factor, 0.0f, 1.0f),
+        c.a
+    );
+}
+
+bool damp_towards(float& current, float target, float speed, float dt, float eps = 0.002f) noexcept {
+    const float diff = target - current;
+    if (std::fabs(diff) <= eps) {
+        if (current != target) {
+            current = target;
+            return true;
+        }
+        return false;
+    }
+    const float alpha = 1.0f - std::exp(-speed * dt);
+    current += diff * alpha;
+    return true;
+}
+
 D2D1_RECT_F to_d2d_rect(const RECT& r) noexcept {
     return D2D1::RectF(rf(r.left), rf(r.top), rf(r.right), rf(r.bottom));
 }
 
-void fill_rounded_box(
-    ID2D1RenderTarget* rt,
-    D2D1_RECT_F rect,
-    float radius,
-    D2D1_COLOR_F fill,
-    D2D1_COLOR_F border,
-    float border_w = 1.0f
-) {
-    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
-    ComPtr<ID2D1SolidColorBrush> fill_brush;
-    if (fill.a > 0.0f && SUCCEEDED(rt->CreateSolidColorBrush(fill, &fill_brush))) {
-        rt->FillRoundedRectangle(rr, fill_brush.Get());
-    }
-    ComPtr<ID2D1SolidColorBrush> border_brush;
-    if (border.a > 0.0f && border_w > 0.0f && SUCCEEDED(rt->CreateSolidColorBrush(border, &border_brush))) {
-        const D2D1_RECT_F inset = D2D1::RectF(
-            rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f
-        );
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(inset, radius, radius), border_brush.Get(), border_w);
-    }
-}
-
 void draw_rambai_logo(
     ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* solid_brush,
     float x,
     float y,
     float s,
-    bool highlighted,
+    float highlight_t,
     D2D1_COLOR_F accent
 ) {
     const float pad = s * 0.04f;
     const float w = s - pad * 2.0f;
     const D2D1_RECT_F outer = D2D1::RectF(x + pad, y + pad, x + pad + w, y + pad + w);
-    const float cr = s * 0.24f;
+    const float cr = s * 0.28f;
 
     const D2D1_GRADIENT_STOP stops[2] = {
         {0.0f, rgba(28, 36, 54, 1.0f)},
@@ -109,138 +123,83 @@ void draw_rambai_logo(
         rt->FillRoundedRectangle(D2D1::RoundedRect(outer, cr, cr), bg_brush.Get());
     }
 
-    ComPtr<ID2D1SolidColorBrush> border_brush;
-    const D2D1_COLOR_F border_col = highlighted
-        ? D2D1::ColorF(
-              std::min(1.0f, accent.r + 0.16f),
-              std::min(1.0f, accent.g + 0.16f),
-              std::min(1.0f, accent.b + 0.16f),
-              1.0f
-          )
-        : accent;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(border_col, &border_brush))) {
-        rt->DrawRoundedRectangle(
-            D2D1::RoundedRect(outer, cr, cr),
-            border_brush.Get(),
-            std::max(1.25f, s * 0.055f)
-        );
+    if (!solid_brush) {
+        return;
     }
+
+    const D2D1_COLOR_F bright_accent = D2D1::ColorF(
+        std::min(1.0f, accent.r + 0.16f),
+        std::min(1.0f, accent.g + 0.16f),
+        std::min(1.0f, accent.b + 0.16f),
+        1.0f
+    );
+    solid_brush->SetColor(lerp_color(accent, bright_accent, highlight_t));
+    rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(outer, cr, cr),
+        solid_brush,
+        std::max(1.25f, s * 0.055f)
+    );
 
     const float chip_x = x + s * 0.20f;
     const float chip_y = y + s * 0.30f;
     const float chip_w = s * 0.60f;
     const float chip_h = s * 0.36f;
-    ComPtr<ID2D1SolidColorBrush> chip_brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(accent, &chip_brush))) {
+    solid_brush->SetColor(accent);
+    rt->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(chip_x, chip_y, chip_x + chip_w, chip_y + chip_h), s * 0.06f, s * 0.06f),
+        solid_brush
+    );
+
+    solid_brush->SetColor(rgba(16, 20, 30, 1.0f));
+    const float die_w = chip_w * 0.22f;
+    const float die_h = chip_h * 0.56f;
+    const float die_y = chip_y + (chip_h - die_h) * 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        const float die_x = chip_x + chip_w * (0.09f + static_cast<float>(i) * 0.30f);
         rt->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(chip_x, chip_y, chip_x + chip_w, chip_y + chip_h), s * 0.05f, s * 0.05f),
-            chip_brush.Get()
+            D2D1::RoundedRect(D2D1::RectF(die_x, die_y, die_x + die_w, die_y + die_h), s * 0.03f, s * 0.03f),
+            solid_brush
         );
     }
 
-    ComPtr<ID2D1SolidColorBrush> die_brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(16, 20, 30, 1.0f), &die_brush))) {
-        const float die_w = chip_w * 0.22f;
-        const float die_h = chip_h * 0.56f;
-        const float die_y = chip_y + (chip_h - die_h) * 0.5f;
-        for (int i = 0; i < 3; ++i) {
-            const float die_x = chip_x + chip_w * (0.09f + static_cast<float>(i) * 0.30f);
-            rt->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(die_x, die_y, die_x + die_w, die_y + die_h), s * 0.025f, s * 0.025f),
-                die_brush.Get()
-            );
-        }
-    }
-
-    ComPtr<ID2D1SolidColorBrush> pin_brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(56, 218, 198, 1.0f), &pin_brush))) {
-        const float pin_w = std::max(1.4f, s * 0.065f);
-        const float pin_h = std::max(2.2f, s * 0.11f);
-        const float pin_y = chip_y + chip_h + s * 0.045f;
-        for (int i = 0; i < 5; ++i) {
-            const float pin_x = chip_x + chip_w * (0.06f + static_cast<float>(i) * 0.205f);
-            rt->FillRectangle(D2D1::RectF(pin_x, pin_y, pin_x + pin_w, pin_y + pin_h), pin_brush.Get());
-        }
-    }
-}
-
-void draw_dwrite_text(
-    ID2D1RenderTarget* rt,
-    IDWriteFactory* dwrite,
-    const std::wstring& family,
-    const std::wstring& text,
-    float font_px,
-    DWRITE_FONT_WEIGHT weight,
-    D2D1_RECT_F rect,
-    D2D1_COLOR_F color,
-    DWRITE_TEXT_ALIGNMENT h_align,
-    DWRITE_PARAGRAPH_ALIGNMENT v_align = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    bool wrap = false
-) {
-    ComPtr<IDWriteTextFormat> fmt;
-    if (FAILED(dwrite->CreateTextFormat(
-            family.c_str(),
-            nullptr,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_px,
-            L"en-us",
-            &fmt
-        ))) {
-        return;
-    }
-
-    fmt->SetTextAlignment(h_align);
-    fmt->SetParagraphAlignment(v_align);
-    fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
-
-    if (!wrap) {
-        ComPtr<IDWriteInlineObject> trim_sign;
-        if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt.Get(), &trim_sign))) {
-            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-            fmt->SetTrimming(&trimming, trim_sign.Get());
-        }
-    }
-
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(color, &brush))) {
-        rt->DrawTextW(
-            text.c_str(),
-            static_cast<UINT32>(text.size()),
-            fmt.Get(),
-            rect,
-            brush.Get(),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP
-        );
+    solid_brush->SetColor(rgba(56, 218, 198, 1.0f));
+    const float pin_w = std::max(1.4f, s * 0.065f);
+    const float pin_h = std::max(2.2f, s * 0.11f);
+    const float pin_y = chip_y + chip_h + s * 0.045f;
+    for (int i = 0; i < 5; ++i) {
+        const float pin_x = chip_x + chip_w * (0.06f + static_cast<float>(i) * 0.205f);
+        rt->FillRectangle(D2D1::RectF(pin_x, pin_y, pin_x + pin_w, pin_y + pin_h), solid_brush);
     }
 }
 
 void draw_gauge_arc(
     ID2D1Factory* factory,
     ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* solid_brush,
     ID2D1StrokeStyle* stroke_style,
     float cx,
     float cy,
     float radius,
     float thickness,
-    uint32_t percent,
+    float percent,
     D2D1_COLOR_F color
 ) {
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(rt->CreateSolidColorBrush(color, &brush))) {
+    if (!solid_brush) {
         return;
     }
 
-    if (percent >= 100) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush.Get(), thickness);
-        return;
-    }
-    if (percent == 0) {
+    const float clamped = std::clamp(percent, 0.0f, 100.0f);
+    if (clamped <= 0.05f) {
         return;
     }
 
-    const float sweep_deg = static_cast<float>(percent) * 3.6f;
+    solid_brush->SetColor(color);
+    if (clamped >= 99.95f) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), solid_brush, thickness);
+        return;
+    }
+
+    const float sweep_deg = clamped * 3.6f;
     const float start_rad = -std::numbers::pi_v<float> * 0.5f;
     const float end_rad = start_rad + sweep_deg * (std::numbers::pi_v<float> / 180.0f);
 
@@ -260,7 +219,7 @@ void draw_gauge_arc(
         ));
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         if (SUCCEEDED(sink->Close())) {
-            rt->DrawGeometry(geom.Get(), brush.Get(), thickness, stroke_style);
+            rt->DrawGeometry(geom.Get(), solid_brush, thickness, stroke_style);
         }
     }
 }
@@ -268,26 +227,32 @@ void draw_gauge_arc(
 void draw_sparkline(
     ID2D1Factory* factory,
     ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* solid_brush,
     ID2D1StrokeStyle* stroke_style,
     D2D1_RECT_F rect,
+    float radius,
     const std::deque<uint32_t>& samples,
     D2D1_COLOR_F line_col
 ) {
-    fill_rounded_box(
-        rt,
-        rect,
-        4.0f,
-        rgba(14, 18, 26, 0.72f),
-        rgba(255, 255, 255, 0.08f),
-        1.0f
+    if (!solid_brush) {
+        return;
+    }
+
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
+    solid_brush->SetColor(rgba(14, 18, 26, 0.72f));
+    rt->FillRoundedRectangle(rr, solid_brush);
+    solid_brush->SetColor(rgba(255, 255, 255, 0.09f));
+    const D2D1_RECT_F inset = D2D1::RectF(
+        rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f
     );
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(inset, std::max(0.0f, radius - 0.5f), std::max(0.0f, radius - 0.5f)), solid_brush, 1.0f);
 
     if (samples.size() < 2) {
         return;
     }
 
-    const float pad_x = 4.0f;
-    const float pad_y = 4.0f;
+    const float pad_x = 5.0f;
+    const float pad_y = 5.0f;
     const float inner_w = std::max(1.0f, (rect.right - rect.left) - pad_x * 2.0f);
     const float inner_h = std::max(1.0f, (rect.bottom - rect.top) - pad_y * 2.0f);
     const float x0 = rect.left + pad_x;
@@ -317,13 +282,8 @@ void draw_sparkline(
         area_sink->AddLine(D2D1::Point2F(plast.x, y_bot));
         area_sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         if (SUCCEEDED(area_sink->Close())) {
-            ComPtr<ID2D1SolidColorBrush> area_brush;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(
-                    D2D1::ColorF(line_col.r, line_col.g, line_col.b, 0.22f),
-                    &area_brush
-                ))) {
-                rt->FillGeometry(area_geom.Get(), area_brush.Get());
-            }
+            solid_brush->SetColor(D2D1::ColorF(line_col.r, line_col.g, line_col.b, 0.22f));
+            rt->FillGeometry(area_geom.Get(), solid_brush);
         }
     }
 
@@ -336,10 +296,8 @@ void draw_sparkline(
         }
         line_sink->EndFigure(D2D1_FIGURE_END_OPEN);
         if (SUCCEEDED(line_sink->Close())) {
-            ComPtr<ID2D1SolidColorBrush> line_brush;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(line_col, &line_brush))) {
-                rt->DrawGeometry(line_geom.Get(), line_brush.Get(), 1.6f, stroke_style);
-            }
+            solid_brush->SetColor(line_col);
+            rt->DrawGeometry(line_geom.Get(), solid_brush, 1.6f, stroke_style);
         }
     }
 }
@@ -352,14 +310,175 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
       ini_path_(std::move(ini_path)),
       accent_color_(rgba(68, 152, 255, 1.0f)),
       accent_hover_color_(rgba(96, 172, 255, 1.0f)) {
+    QueryPerformanceFrequency(&qpc_freq_);
+    QueryPerformanceCounter(&last_anim_qpc_);
     status_line_ = std::format(
         L"Ready  •  Global Shortcut: {}",
         format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk)
     );
 }
 
+MainWindow::~MainWindow() {
+    release_backbuffer();
+}
+
 int MainWindow::sx(int logical_px) const noexcept {
     return MulDiv(logical_px, static_cast<int>(dpi_), 96);
+}
+
+void MainWindow::ensure_backbuffer(HDC ref_dc, int w, int h) {
+    if (back_dc_ && back_bmp_ && back_bits_ && back_w_ == w && back_h_ == h) {
+        return;
+    }
+    release_backbuffer();
+
+    back_dc_ = CreateCompatibleDC(ref_dc);
+    if (!back_dc_) {
+        return;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    back_bmp_ = CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, &back_bits_, nullptr, 0);
+    if (!back_bmp_ || !back_bits_) {
+        release_backbuffer();
+        return;
+    }
+
+    back_old_bmp_ = SelectObject(back_dc_, back_bmp_);
+    back_w_ = w;
+    back_h_ = h;
+}
+
+void MainWindow::release_backbuffer() noexcept {
+    if (back_dc_) {
+        if (back_old_bmp_) {
+            SelectObject(back_dc_, back_old_bmp_);
+            back_old_bmp_ = nullptr;
+        }
+        DeleteDC(back_dc_);
+        back_dc_ = nullptr;
+    }
+    if (back_bmp_) {
+        DeleteObject(back_bmp_);
+        back_bmp_ = nullptr;
+    }
+    back_bits_ = nullptr;
+    back_w_ = 0;
+    back_h_ = 0;
+}
+
+IDWriteTextFormat* MainWindow::get_text_format(
+    float font_px,
+    DWRITE_FONT_WEIGHT weight,
+    DWRITE_TEXT_ALIGNMENT h_align,
+    DWRITE_PARAGRAPH_ALIGNMENT v_align,
+    bool wrap
+) {
+    if (!dwrite_factory_) {
+        return nullptr;
+    }
+    const TextFormatKey key{
+        static_cast<int>(std::lround(font_px * 10.0f)),
+        static_cast<int>(weight),
+        static_cast<int>(h_align),
+        static_cast<int>(v_align),
+        wrap
+    };
+    if (const auto it = text_formats_.find(key); it != text_formats_.end()) {
+        return it->second.Get();
+    }
+
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(dwrite_factory_->CreateTextFormat(
+            ui_font_family_.c_str(),
+            nullptr,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_px,
+            L"en-us",
+            &fmt
+        ))) {
+        return nullptr;
+    }
+
+    fmt->SetTextAlignment(h_align);
+    fmt->SetParagraphAlignment(v_align);
+    fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    if (!wrap) {
+        ComPtr<IDWriteInlineObject> trim_sign;
+        if (SUCCEEDED(dwrite_factory_->CreateEllipsisTrimmingSign(fmt.Get(), &trim_sign))) {
+            const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            fmt->SetTrimming(&trimming, trim_sign.Get());
+        }
+    }
+
+    IDWriteTextFormat* raw = fmt.Get();
+    text_formats_.emplace(key, std::move(fmt));
+    return raw;
+}
+
+void MainWindow::draw_text(
+    ID2D1RenderTarget* rt,
+    const std::wstring& text,
+    float font_px,
+    DWRITE_FONT_WEIGHT weight,
+    D2D1_RECT_F rect,
+    D2D1_COLOR_F color,
+    DWRITE_TEXT_ALIGNMENT h_align,
+    DWRITE_PARAGRAPH_ALIGNMENT v_align,
+    bool wrap
+) {
+    if (!solid_brush_) {
+        return;
+    }
+    IDWriteTextFormat* fmt = get_text_format(font_px, weight, h_align, v_align, wrap);
+    if (!fmt) {
+        return;
+    }
+    solid_brush_->SetColor(color);
+    rt->DrawTextW(
+        text.c_str(),
+        static_cast<UINT32>(text.size()),
+        fmt,
+        rect,
+        solid_brush_.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_CLIP
+    );
+}
+
+void MainWindow::fill_box(
+    ID2D1RenderTarget* rt,
+    D2D1_RECT_F rect,
+    float radius,
+    D2D1_COLOR_F fill,
+    D2D1_COLOR_F border,
+    float border_w
+) {
+    if (!solid_brush_) {
+        return;
+    }
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
+    if (fill.a > 0.0f) {
+        solid_brush_->SetColor(fill);
+        rt->FillRoundedRectangle(rr, solid_brush_.Get());
+    }
+    if (border.a > 0.0f && border_w > 0.0f) {
+        solid_brush_->SetColor(border);
+        const D2D1_RECT_F inset = D2D1::RectF(
+            rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f
+        );
+        const float ir = std::max(0.0f, radius - 0.5f);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(inset, ir, ir), solid_brush_.Get(), border_w);
+    }
 }
 
 void MainWindow::refresh_accent_color() noexcept {
@@ -451,7 +570,7 @@ void MainWindow::ensure_render_target() {
     }
 
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f,
         96.0f,
@@ -459,9 +578,23 @@ void MainWindow::ensure_render_target() {
         D2D1_FEATURE_LEVEL_DEFAULT
     );
 
-    if (SUCCEEDED(d2d_factory_->CreateDCRenderTarget(&props, &dc_rt_))) {
+    HRESULT hr = d2d_factory_->CreateDCRenderTarget(&props, &dc_rt_);
+    if (FAILED(hr)) {
+        const D2D1_RENDER_TARGET_PROPERTIES sw_props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f,
+            96.0f,
+            D2D1_RENDER_TARGET_USAGE_NONE,
+            D2D1_FEATURE_LEVEL_DEFAULT
+        );
+        hr = d2d_factory_->CreateDCRenderTarget(&sw_props, &dc_rt_);
+    }
+
+    if (SUCCEEDED(hr) && dc_rt_) {
         dc_rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc_rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        dc_rt_->CreateSolidColorBrush(rgba(255, 255, 255, 1.0f), &solid_brush_);
 
         ComPtr<IDWriteRenderingParams> base_params;
         if (SUCCEEDED(dwrite_factory_->CreateRenderingParams(&base_params))) {
@@ -477,6 +610,24 @@ void MainWindow::ensure_render_target() {
                 ))) {
                 dc_rt_->SetTextRenderingParams(crisp_params.Get());
             }
+        }
+    }
+}
+
+void MainWindow::update_window_region(int w, int h) {
+    if (!hwnd_ || w <= 0 || h <= 0) {
+        return;
+    }
+    if (dwm_rounded_) {
+        SetWindowRgn(hwnd_, nullptr, TRUE);
+        return;
+    }
+    // Windows 10 fallback for rounded outer corners when DWM corner preference is unavailable.
+    const int d = sx(24);
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+    if (rgn) {
+        if (!SetWindowRgn(hwnd_, rgn, TRUE)) {
+            DeleteObject(rgn);
         }
     }
 }
@@ -554,11 +705,13 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     const int cx = std::max<int>(0, (screen_w - scaled_w) / 2);
     const int cy = std::max<int>(0, (screen_h - scaled_h) / 2);
     SetWindowPos(hwnd_, nullptr, cx, cy, scaled_w, scaled_h, SWP_NOZORDER | SWP_FRAMECHANGED);
+    update_window_region(scaled_w, scaled_h);
 
     if (!start_minimized) {
         refresh_top_processes();
     }
     rebuild_layout();
+    sync_animation_targets(true);
 
     if (!start_minimized) {
         ShowWindow(hwnd_, SW_SHOW);
@@ -574,9 +727,11 @@ void MainWindow::apply_dark_mica_chrome() {
     DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
 
     const DWORD corner = kDwmCornerRound;
-    DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &corner, sizeof(corner));
+    const HRESULT corner_hr =
+        DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &corner, sizeof(corner));
+    dwm_rounded_ = SUCCEEDED(corner_hr);
 
-    const COLORREF border = RGB(68, 76, 94);
+    const COLORREF border = RGB(74, 84, 106);
     DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &border, sizeof(border));
 
     DWORD backdrop = kDwmBackdropMica;
@@ -595,17 +750,153 @@ void MainWindow::apply_dark_mica_chrome() {
     }
 }
 
+float MainWindow::get_anim_value(
+    const std::unordered_map<int, float>& map,
+    ControlId id,
+    float fallback
+) const noexcept {
+    if (const auto it = map.find(static_cast<int>(id)); it != map.end()) {
+        return it->second;
+    }
+    return fallback;
+}
+
+void MainWindow::sync_animation_targets(bool snap_immediately) {
+    const float target_load = static_cast<float>(std::min<uint32_t>(snap_.memory_load_percent, 100));
+    float target_active = 0.0f;
+    float target_mod = 0.0f;
+    float target_standby = 0.0f;
+    if (snap_.total_phys_bytes > 0) {
+        const double inv = 1.0 / static_cast<double>(snap_.total_phys_bytes);
+        target_active = static_cast<float>(std::clamp(static_cast<double>(snap_.active_bytes) * inv, 0.0, 1.0));
+        target_mod = static_cast<float>(std::clamp(static_cast<double>(snap_.modified_bytes) * inv, 0.0, 1.0));
+        target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
+    }
+
+    if (snap_immediately || !anim_initialized_) {
+        anim_load_percent_ = target_load;
+        anim_active_ratio_ = target_active;
+        anim_modified_ratio_ = target_mod;
+        anim_standby_ratio_ = target_standby;
+        for (const auto& item : items_) {
+            const int key = static_cast<int>(item.id);
+            if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
+                toggle_anim_[key] = item.checked ? 1.0f : 0.0f;
+            }
+            hover_anim_[key] = (item.id == hovered_id_) ? 1.0f : 0.0f;
+            press_anim_[key] = (item.id == pressed_id_) ? 1.0f : 0.0f;
+        }
+        anim_initialized_ = true;
+        return;
+    }
+
+    for (const auto& item : items_) {
+        const int key = static_cast<int>(item.id);
+        if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
+            toggle_anim_.try_emplace(key, item.checked ? 1.0f : 0.0f);
+        }
+        hover_anim_.try_emplace(key, 0.0f);
+        press_anim_.try_emplace(key, 0.0f);
+    }
+
+    ensure_anim_timer();
+}
+
+void MainWindow::ensure_anim_timer() {
+    if (!hwnd_ || !IsWindowVisible(hwnd_) || anim_timer_active_) {
+        return;
+    }
+    QueryPerformanceCounter(&last_anim_qpc_);
+    SetTimer(hwnd_, kTimerAnimId, kAnimIntervalMs, nullptr);
+    anim_timer_active_ = true;
+}
+
+void MainWindow::stop_anim_timer() noexcept {
+    if (hwnd_ && anim_timer_active_) {
+        KillTimer(hwnd_, kTimerAnimId);
+    }
+    anim_timer_active_ = false;
+}
+
+void MainWindow::step_animations() {
+    if (!hwnd_ || !IsWindowVisible(hwnd_)) {
+        stop_anim_timer();
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    float dt = 1.0f / 60.0f;
+    if (qpc_freq_.QuadPart > 0) {
+        dt = static_cast<float>(now.QuadPart - last_anim_qpc_.QuadPart) /
+             static_cast<float>(qpc_freq_.QuadPart);
+    }
+    last_anim_qpc_ = now;
+    dt = std::clamp(dt, 0.001f, 0.05f);
+
+    bool any_active = false;
+
+    const float target_load = static_cast<float>(std::min<uint32_t>(snap_.memory_load_percent, 100));
+    float target_active = 0.0f;
+    float target_mod = 0.0f;
+    float target_standby = 0.0f;
+    if (snap_.total_phys_bytes > 0) {
+        const double inv = 1.0 / static_cast<double>(snap_.total_phys_bytes);
+        target_active = static_cast<float>(std::clamp(static_cast<double>(snap_.active_bytes) * inv, 0.0, 1.0));
+        target_mod = static_cast<float>(std::clamp(static_cast<double>(snap_.modified_bytes) * inv, 0.0, 1.0));
+        target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
+    }
+
+    any_active |= damp_towards(anim_load_percent_, target_load, 10.5f, dt, 0.05f);
+    any_active |= damp_towards(anim_active_ratio_, target_active, 11.0f, dt, 0.0005f);
+    any_active |= damp_towards(anim_modified_ratio_, target_mod, 11.0f, dt, 0.0005f);
+    any_active |= damp_towards(anim_standby_ratio_, target_standby, 11.0f, dt, 0.0005f);
+
+    for (const auto& item : items_) {
+        const int key = static_cast<int>(item.id);
+        const float hover_target = (item.id == hovered_id_) ? 1.0f : 0.0f;
+        const float press_target = (item.id == pressed_id_) ? 1.0f : 0.0f;
+
+        float& h_val = hover_anim_[key];
+        any_active |= damp_towards(h_val, hover_target, 18.0f, dt, 0.005f);
+
+        float& p_val = press_anim_[key];
+        any_active |= damp_towards(p_val, press_target, 24.0f, dt, 0.005f);
+
+        if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
+            auto [it, inserted] = toggle_anim_.try_emplace(key, item.checked ? 1.0f : 0.0f);
+            if (!inserted) {
+                const float t_target = item.checked ? 1.0f : 0.0f;
+                any_active |= damp_towards(it->second, t_target, 18.0f, dt, 0.005f);
+            }
+        }
+    }
+
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (!any_active) {
+        stop_anim_timer();
+    }
+}
+
 void MainWindow::switch_view(ViewMode next_view) {
     view_ = next_view;
     capturing_hotkey_ = false;
     hovered_id_ = ControlId::None;
     pressed_id_ = ControlId::None;
+    hover_anim_.clear();
+    press_anim_.clear();
     if (view_ == ViewMode::Dashboard) {
         refresh_top_processes();
     } else if (view_ == ViewMode::Settings) {
         startup_enabled_ = is_startup_task_enabled();
     }
     rebuild_layout();
+    for (const auto& item : items_) {
+        const int key = static_cast<int>(item.id);
+        if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
+            toggle_anim_[key] = item.checked ? 1.0f : 0.0f;
+        }
+    }
     if (hwnd_ && IsWindowVisible(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -631,15 +922,19 @@ void MainWindow::rebuild_layout() {
         view_ == ViewMode::About
     });
 
-    // Frameless window controls + Settings toggle (top-right).
+    // Frameless window controls + Settings toggle (top-right, aligned on y=22..50).
     const int ctrl_y = sx(22);
     const int ctrl_h = sx(28);
     const int ctrl_w = sx(30);
     const int set_w = sx(66);
+    const int close_l = w - pad - ctrl_w;
+    const int min_l = close_l - sx(6) - ctrl_w;
+    const int set_r = min_l - sx(8);
+    const int set_l = set_r - set_w;
 
     items_.push_back({
         ControlId::BtnSettingsToggle,
-        {w - pad - ctrl_w * 2 - sx(12) - set_w, ctrl_y, w - pad - ctrl_w * 2 - sx(12), ctrl_y + ctrl_h},
+        {set_l, ctrl_y, set_r, ctrl_y + ctrl_h},
         view_ == ViewMode::Settings ? L"Done" : L"Settings",
         ItemKind::CompactButton,
         view_ == ViewMode::Settings,
@@ -648,7 +943,7 @@ void MainWindow::rebuild_layout() {
     });
     items_.push_back({
         ControlId::BtnMinimize,
-        {w - pad - ctrl_w * 2 - sx(6), ctrl_y, w - pad - ctrl_w - sx(6), ctrl_y + ctrl_h},
+        {min_l, ctrl_y, min_l + ctrl_w, ctrl_y + ctrl_h},
         L"Minimize",
         ItemKind::WindowControl,
         false,
@@ -657,7 +952,7 @@ void MainWindow::rebuild_layout() {
     });
     items_.push_back({
         ControlId::BtnClose,
-        {w - pad - ctrl_w, ctrl_y, w - pad, ctrl_y + ctrl_h},
+        {close_l, ctrl_y, close_l + ctrl_w, ctrl_y + ctrl_h},
         config_.minimize_on_close ? L"Hide to System Tray" : L"Exit RamBai",
         ItemKind::WindowControl,
         false,
@@ -698,8 +993,8 @@ void MainWindow::rebuild_layout() {
         const int step_w = sx(26);
         const int step_h = sx(22);
         const int val_w = sx(74);
-        const int row_y0 = sx(92);
-        const int row_step = sx(27);
+        const int row_y0 = sx(94);
+        const int row_step = sx(26);
 
         const ControlId minus_ids[4] = {
             ControlId::BtnStepRamMinus,
@@ -776,7 +1071,7 @@ void MainWindow::rebuild_layout() {
         const int clr_y = sx(404);
         items_.push_back({
             ControlId::BtnClearExclusions,
-            {card_right - sx(86), clr_y, card_right, clr_y + sx(22)},
+            {card_right - sx(82), clr_y, card_right, clr_y + sx(22)},
             L"Clear All",
             ItemKind::CompactButton,
             false,
@@ -796,7 +1091,7 @@ void MainWindow::rebuild_layout() {
         const int chip_gap = sx(8);
         const int chip_w = (card_in_w - chip_gap * 2) / 3;
         const int chip_h = sx(24);
-        const int chip_y0 = sx(434);
+        const int chip_y0 = sx(436);
         const int chip_step = sx(28);
 
         for (size_t i = 0; i < chip_count; ++i) {
@@ -852,7 +1147,7 @@ void MainWindow::rebuild_layout() {
     }
 
     // Dashboard primary clean action buttons.
-    const int btn_y = sx(242);
+    const int btn_y = sx(240);
     const int btn_h = sx(40);
     items_.push_back({
         ControlId::BtnSafeClean,
@@ -877,7 +1172,7 @@ void MainWindow::rebuild_layout() {
     const int card_in_w = full_w - sx(32);
     const int card_right = card_in_x + card_in_w;
 
-    // Top Memory Processes card (rows at y = 324, 349, 374).
+    // Top Memory Processes card (rows aligned evenly inside y=290..402).
     const ControlId protect_ids[kMaxTopProcesses] = {
         ControlId::BtnProcProtect0,
         ControlId::BtnProcProtect1,
@@ -888,9 +1183,9 @@ void MainWindow::rebuild_layout() {
         ControlId::BtnProcTrim1,
         ControlId::BtnProcTrim2
     };
-    const int proc_y0 = sx(323);
-    const int proc_step = sx(25);
-    const int proc_btn_h = sx(20);
+    const int proc_y0 = sx(321);
+    const int proc_step = sx(26);
+    const int proc_btn_h = sx(21);
     const int trim_w = sx(48);
     const int prot_w = sx(68);
 
@@ -921,7 +1216,7 @@ void MainWindow::rebuild_layout() {
     const int col_gap = sx(14);
     const int col_w = (card_in_w - col_gap) / 2;
     const int chk_y0 = sx(442);
-    const int chk_h = sx(24);
+    const int chk_h = sx(22);
     const int chk_step = sx(26);
 
     auto add_chk = [&](ControlId id, int col, int row, const wchar_t* label, bool checked) {
@@ -959,7 +1254,7 @@ void MainWindow::rebuild_layout() {
     });
 
     // Utility buttons inside Smart Auto-Clean card.
-    const int util_y = sx(596);
+    const int util_y = sx(595);
     const int util_h = sx(26);
     const int ini_w = sx(132);
     const int upd_w = sx(152);
@@ -979,7 +1274,7 @@ void MainWindow::rebuild_layout() {
 
     items_.push_back({
         ControlId::BtnUpdate,
-        {card_in_x + card_in_w - ini_w - sx(8) - upd_w, util_y, card_in_x + card_in_w - ini_w - sx(8), util_y + util_h},
+        {card_right - ini_w - sx(8) - upd_w, util_y, card_right - ini_w - sx(8), util_y + util_h},
         upd_label,
         ItemKind::CompactButton,
         upd_primary,
@@ -988,7 +1283,7 @@ void MainWindow::rebuild_layout() {
     });
     items_.push_back({
         ControlId::BtnOpenIni,
-        {card_in_x + card_in_w - ini_w, util_y, card_in_x + card_in_w, util_y + util_h},
+        {card_right - ini_w, util_y, card_right, util_y + util_h},
         L"Edit Configuration",
         ItemKind::CompactButton,
         false,
@@ -1029,6 +1324,7 @@ void MainWindow::refresh_telemetry() {
             refresh_top_processes();
             rebuild_layout();
         }
+        sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -1099,7 +1395,7 @@ void MainWindow::execute_clean(const CleanOptions& opts, const wchar_t* tag) {
             );
         } else {
             status_line_ = std::format(
-                L"{}: Available {}, Standby {} in {} milliseconds",
+                L"{}: Available {}, Standby {} in {} ms",
                 tag,
                 MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
                 MemoryEngine::format_signed_mb(rep.standby_delta_bytes),
@@ -1108,7 +1404,7 @@ void MainWindow::execute_clean(const CleanOptions& opts, const wchar_t* tag) {
         }
     } else {
         status_line_ = std::format(
-            L"{}: Available {} ({} succeeded, {} failed in {} milliseconds)",
+            L"{}: Available {} ({} succeeded, {} failed in {} ms)",
             tag,
             MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
             rep.steps_succeeded,
@@ -1122,6 +1418,7 @@ void MainWindow::execute_clean(const CleanOptions& opts, const wchar_t* tag) {
             refresh_top_processes();
             rebuild_layout();
         }
+        sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -1155,6 +1452,7 @@ void MainWindow::handle_trim_process(size_t index) {
 
     refresh_top_processes();
     rebuild_layout();
+    sync_animation_targets(false);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1174,6 +1472,7 @@ void MainWindow::handle_toggle_protect_process(size_t index) {
     }
     save_config(ini_path_, config_);
     rebuild_layout();
+    sync_animation_targets(false);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1338,10 +1637,12 @@ void MainWindow::handle_click(ControlId id) {
             return;
         }
         case ControlId::BtnMinimize:
+            stop_anim_timer();
             ShowWindow(hwnd_, SW_MINIMIZE);
             break;
         case ControlId::BtnClose:
             if (config_.minimize_on_close) {
+                stop_anim_timer();
                 ShowWindow(hwnd_, SW_HIDE);
                 trim_self_working_set();
             } else {
@@ -1464,6 +1765,7 @@ void MainWindow::handle_click(ControlId id) {
                 status_line_ = err.empty() ? L"Failed to update Windows startup task." : err;
             }
             rebuild_layout();
+            sync_animation_targets(false);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -1555,13 +1857,14 @@ void MainWindow::handle_click(ControlId id) {
     if (config_dirty) {
         save_config(ini_path_, config_);
         rebuild_layout();
+        sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
 void MainWindow::paint(HDC hdc) {
     ensure_render_target();
-    if (!dc_rt_) {
+    if (!dc_rt_ || !solid_brush_) {
         return;
     }
 
@@ -1573,26 +1876,15 @@ void MainWindow::paint(HDC hdc) {
         return;
     }
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    gdi::MemDC mem_dc(hdc);
-    gdi::UniqueBitmap back_buf(CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!mem_dc || !back_buf || !bits) {
+    ensure_backbuffer(hdc, w, h);
+    if (!back_dc_ || !back_bits_) {
         return;
     }
 
-    std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-    HGDIOBJ old_bmp = SelectObject(mem_dc.get(), back_buf.get());
+    std::memset(back_bits_, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
 
     const RECT bind_rc{0, 0, w, h};
-    if (SUCCEEDED(dc_rt_->BindDC(mem_dc.get(), &bind_rc))) {
+    if (SUCCEEDED(dc_rt_->BindDC(back_dc_, &bind_rc))) {
         dc_rt_->BeginDraw();
 
         if (mica_enabled_) {
@@ -1613,9 +1905,16 @@ void MainWindow::paint(HDC hdc) {
                 ))) {
                 dc_rt_->FillRectangle(D2D1::RectF(0.0f, 0.0f, rf(w), rf(h)), bg_grad.Get());
             }
-            ComPtr<ID2D1SolidColorBrush> border_br;
-            if (SUCCEEDED(dc_rt_->CreateSolidColorBrush(rgba(58, 66, 84, 1.0f), &border_br))) {
-                dc_rt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, rf(w) - 0.5f, rf(h) - 0.5f), border_br.Get(), 1.0f);
+            solid_brush_->SetColor(rgba(68, 78, 98, 1.0f));
+            const float outer_r = dwm_rounded_ ? 0.0f : rf(sx(12));
+            if (outer_r > 0.0f) {
+                dc_rt_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, rf(w) - 0.5f, rf(h) - 0.5f), outer_r, outer_r),
+                    solid_brush_.Get(),
+                    1.0f
+                );
+            } else {
+                dc_rt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, rf(w) - 0.5f, rf(h) - 0.5f), solid_brush_.Get(), 1.0f);
             }
         }
 
@@ -1630,33 +1929,35 @@ void MainWindow::paint(HDC hdc) {
         const D2D1_COLOR_F col_warn = rgba(244, 182, 68, 1.0f);
         const D2D1_COLOR_F col_accent = accent_color_;
 
-        // Large clickable brand logo + title + interactive hint pill (top-left).
-        const bool logo_hot = (hovered_id_ == ControlId::BtnLogoAbout);
+        // Brand logo + title + interactive highlight pill (top-left).
+        const float logo_ht = std::max(
+            get_anim_value(hover_anim_, ControlId::BtnLogoAbout, 0.0f),
+            view_ == ViewMode::About ? 1.0f : 0.0f
+        );
         const D2D1_RECT_F brand_rc = D2D1::RectF(rf(pad), rf(sx(14)), rf(pad + sx(226)), rf(sx(60)));
-        if (logo_hot || view_ == ViewMode::About) {
-            fill_rounded_box(
+        if (logo_ht > 0.01f) {
+            fill_box(
                 dc_rt_.Get(),
                 brand_rc,
-                rf(sx(10)),
-                rgba(46, 56, 76, mica_enabled_ ? 0.65f : 0.85f),
-                D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.45f)
+                rf(sx(12)),
+                rgba(46, 56, 76, (mica_enabled_ ? 0.65f : 0.85f) * logo_ht),
+                D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.45f * logo_ht)
             );
         }
 
         const float logo_sz = rf(sx(40));
         draw_rambai_logo(
             dc_rt_.Get(),
+            solid_brush_.Get(),
             rf(pad + sx(4)),
             rf(sx(17)),
             logo_sz,
-            logo_hot || view_ == ViewMode::About,
+            logo_ht,
             col_accent
         );
 
-        draw_dwrite_text(
+        draw_text(
             dc_rt_.Get(),
-            dwrite_factory_.Get(),
-            ui_font_family_,
             kAppName,
             pt_px(13.5f),
             DWRITE_FONT_WEIGHT_BOLD,
@@ -1668,38 +1969,36 @@ void MainWindow::paint(HDC hdc) {
         const std::wstring brand_sub = (view_ == ViewMode::About)
             ? std::format(L"Version {}  •  Click to Return", kAppVersionW)
             : std::format(L"Version {}  •  About RamBai", kAppVersionW);
-        draw_dwrite_text(
+        draw_text(
             dc_rt_.Get(),
-            dwrite_factory_.Get(),
-            ui_font_family_,
             brand_sub,
             pt_px(8.5f),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             D2D1::RectF(rf(pad + sx(52)), rf(sx(38)), rf(pad + sx(222)), rf(sx(56))),
-            logo_hot ? col_accent : col_sub,
+            lerp_color(col_sub, col_accent, logo_ht),
             DWRITE_TEXT_ALIGNMENT_LEADING
         );
 
-        // Privilege pill (left of Settings and window controls).
+        // Privilege capsule pill (aligned flush with Settings and window controls).
         const bool ready = engine_.is_elevated() && engine_.has_profile_priv();
         const D2D1_COLOR_F badge_col = ready ? col_ok : col_warn;
+        const int priv_r_x = w - pad - sx(148);
+        const int priv_l_x = priv_r_x - sx(98);
         const D2D1_RECT_F priv_rc = D2D1::RectF(
-            rf(w - pad - sx(242)),
-            rf(sx(24)),
-            rf(w - pad - sx(144)),
-            rf(sx(48))
+            rf(priv_l_x),
+            rf(sx(23)),
+            rf(priv_r_x),
+            rf(sx(49))
         );
-        fill_rounded_box(
+        fill_box(
             dc_rt_.Get(),
             priv_rc,
-            rf(sx(7)),
+            (priv_rc.bottom - priv_rc.top) * 0.5f,
             D2D1::ColorF(badge_col.r, badge_col.g, badge_col.b, 0.16f),
             D2D1::ColorF(badge_col.r, badge_col.g, badge_col.b, 0.58f)
         );
-        draw_dwrite_text(
+        draw_text(
             dc_rt_.Get(),
-            dwrite_factory_.Get(),
-            ui_font_family_,
             ready ? L"Administrator" : L"Limited Access",
             pt_px(8.0f),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -1716,7 +2015,7 @@ void MainWindow::paint(HDC hdc) {
             paint_dashboard(dc_rt_.Get(), w, h);
         }
 
-        // Render interactive controls.
+        // Render interactive controls with smooth hover, press, and toggle interpolation.
         const D2D1_COLOR_F col_card_border = rgba(255, 255, 255, 0.14f);
         const D2D1_COLOR_F col_accent_hover = accent_hover_color_;
         const D2D1_COLOR_F col_btn = rgba(44, 51, 66, mica_enabled_ ? 0.88f : 0.96f);
@@ -1727,38 +2026,41 @@ void MainWindow::paint(HDC hdc) {
             if (item.kind == ItemKind::BrandLogo) {
                 continue;
             }
-            const bool hot = (item.id == hovered_id_);
+            const float ht = get_anim_value(hover_anim_, item.id, (item.id == hovered_id_) ? 1.0f : 0.0f);
+            const float pt = get_anim_value(press_anim_, item.id, (item.id == pressed_id_) ? 1.0f : 0.0f);
             const D2D1_RECT_F r = to_d2d_rect(item.rect);
 
             if (item.kind == ItemKind::WindowControl) {
-                if (hot) {
-                    const D2D1_COLOR_F fill = item.is_danger_hover ? col_danger : col_btn_hover;
-                    fill_rounded_box(dc_rt_.Get(), r, rf(sx(6)), fill, fill, 0.0f);
+                if (ht > 0.01f) {
+                    D2D1_COLOR_F fill = item.is_danger_hover ? col_danger : col_btn_hover;
+                    fill = scale_rgb(fill, 1.0f - 0.12f * pt);
+                    fill.a *= ht;
+                    fill_box(dc_rt_.Get(), r, rf(sx(8)), fill, fill, 0.0f);
                 }
-                ComPtr<ID2D1SolidColorBrush> icon_brush;
-                dc_rt_->CreateSolidColorBrush(hot ? rgba(255, 255, 255, 1.0f) : col_sub, &icon_brush);
-                if (icon_brush) {
-                    const float cx = (r.left + r.right) * 0.5f;
-                    const float cy = (r.top + r.bottom) * 0.5f;
-                    const float d = rf(sx(4));
-                    if (item.id == ControlId::BtnMinimize) {
-                        dc_rt_->DrawLine(D2D1::Point2F(cx - d, cy), D2D1::Point2F(cx + d, cy), icon_brush.Get(), 1.5f);
-                    } else {
-                        dc_rt_->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), icon_brush.Get(), 1.5f);
-                        dc_rt_->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), icon_brush.Get(), 1.5f);
-                    }
+                solid_brush_->SetColor(lerp_color(col_sub, rgba(255, 255, 255, 1.0f), ht));
+                const float cx = (r.left + r.right) * 0.5f;
+                const float cy = (r.top + r.bottom) * 0.5f;
+                const float d = rf(sx(4));
+                if (item.id == ControlId::BtnMinimize) {
+                    dc_rt_->DrawLine(D2D1::Point2F(cx - d, cy), D2D1::Point2F(cx + d, cy), solid_brush_.Get(), 1.5f, round_stroke_.Get());
+                } else {
+                    dc_rt_->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), solid_brush_.Get(), 1.5f, round_stroke_.Get());
+                    dc_rt_->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), solid_brush_.Get(), 1.5f, round_stroke_.Get());
                 }
             } else if (item.kind == ItemKind::Button || item.kind == ItemKind::CompactButton) {
                 const bool compact = (item.kind == ItemKind::CompactButton);
-                D2D1_COLOR_F fill = item.is_primary
-                    ? (hot ? col_accent_hover : col_accent)
-                    : (hot ? (item.is_danger_hover ? col_danger : col_btn_hover) : col_btn);
-                const D2D1_COLOR_F border = item.is_primary ? rgba(255, 255, 255, 0.28f) : col_card_border;
-                fill_rounded_box(dc_rt_.Get(), r, rf(sx(compact ? 7 : 9)), fill, border);
-                draw_dwrite_text(
+                const D2D1_COLOR_F base_fill = item.is_primary ? col_accent : col_btn;
+                const D2D1_COLOR_F target_fill = item.is_primary
+                    ? col_accent_hover
+                    : (item.is_danger_hover ? col_danger : col_btn_hover);
+                D2D1_COLOR_F fill = lerp_color(base_fill, target_fill, ht);
+                fill = scale_rgb(fill, 1.0f - 0.10f * pt);
+                const D2D1_COLOR_F border = item.is_primary
+                    ? rgba(255, 255, 255, 0.28f)
+                    : lerp_color(col_card_border, rgba(255, 255, 255, 0.24f), ht);
+                fill_box(dc_rt_.Get(), r, rf(sx(compact ? 8 : 11)), fill, border);
+                draw_text(
                     dc_rt_.Get(),
-                    dwrite_factory_.Get(),
-                    ui_font_family_,
                     item.label,
                     pt_px(compact ? 8.2f : 9.5f),
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -1767,98 +2069,84 @@ void MainWindow::paint(HDC hdc) {
                     DWRITE_TEXT_ALIGNMENT_CENTER
                 );
             } else if (item.kind == ItemKind::Chip) {
-                const D2D1_COLOR_F fill = hot
-                    ? rgba(188, 56, 64, 0.85f)
-                    : D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.18f);
-                const D2D1_COLOR_F border = hot
-                    ? rgba(244, 112, 118, 0.9f)
-                    : D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.55f);
-                fill_rounded_box(dc_rt_.Get(), r, rf(sx(6)), fill, border);
-                draw_dwrite_text(
+                const D2D1_COLOR_F base_fill = D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.18f);
+                const D2D1_COLOR_F hot_fill = rgba(188, 56, 64, 0.85f);
+                const D2D1_COLOR_F base_border = D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.55f);
+                const D2D1_COLOR_F hot_border = rgba(244, 112, 118, 0.9f);
+                D2D1_COLOR_F fill = scale_rgb(lerp_color(base_fill, hot_fill, ht), 1.0f - 0.10f * pt);
+                fill_box(dc_rt_.Get(), r, (r.bottom - r.top) * 0.5f, fill, lerp_color(base_border, hot_border, ht));
+                draw_text(
                     dc_rt_.Get(),
-                    dwrite_factory_.Get(),
-                    ui_font_family_,
                     item.label,
                     pt_px(8.0f),
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    D2D1::RectF(r.left + rf(sx(6)), r.top, r.right - rf(sx(6)), r.bottom),
+                    D2D1::RectF(r.left + rf(sx(8)), r.top, r.right - rf(sx(8)), r.bottom),
                     col_text,
                     DWRITE_TEXT_ALIGNMENT_CENTER
                 );
             } else if (item.kind == ItemKind::Checkbox) {
+                const float ct = get_anim_value(toggle_anim_, item.id, item.checked ? 1.0f : 0.0f);
                 const float box = rf(sx(16));
                 const float by = r.top + ((r.bottom - r.top) - box) * 0.5f;
                 const D2D1_RECT_F br = D2D1::RectF(r.left, by, r.left + box, by + box);
-                fill_rounded_box(
-                    dc_rt_.Get(),
-                    br,
-                    rf(sx(4)),
-                    item.checked ? col_accent : rgba(20, 24, 34, 0.85f),
-                    (hot || item.checked) ? col_accent : rgba(255, 255, 255, 0.34f)
-                );
-                if (item.checked) {
-                    ComPtr<ID2D1SolidColorBrush> chk_brush;
-                    dc_rt_->CreateSolidColorBrush(rgba(255, 255, 255, 1.0f), &chk_brush);
-                    if (chk_brush) {
-                        const float sw = std::max(1.8f, rf(sx(2)) * 0.9f);
-                        const D2D1_POINT_2F p0 = D2D1::Point2F(br.left + box * 0.22f, br.top + box * 0.52f);
-                        const D2D1_POINT_2F p1 = D2D1::Point2F(br.left + box * 0.43f, br.top + box * 0.74f);
-                        const D2D1_POINT_2F p2 = D2D1::Point2F(br.left + box * 0.80f, br.top + box * 0.28f);
-                        dc_rt_->DrawLine(p0, p1, chk_brush.Get(), sw, round_stroke_.Get());
-                        dc_rt_->DrawLine(p1, p2, chk_brush.Get(), sw, round_stroke_.Get());
-                    }
+                const D2D1_COLOR_F box_fill = lerp_color(rgba(20, 24, 34, 0.85f), col_accent, ct);
+                const D2D1_COLOR_F box_border = lerp_color(rgba(255, 255, 255, 0.34f), col_accent, std::max(ht, ct));
+                fill_box(dc_rt_.Get(), br, rf(sx(5)), box_fill, box_border);
+                if (ct > 0.05f) {
+                    solid_brush_->SetColor(rgba(255, 255, 255, ct));
+                    const float sw = std::max(1.8f, rf(sx(2)) * 0.9f);
+                    const D2D1_POINT_2F p0 = D2D1::Point2F(br.left + box * 0.22f, br.top + box * 0.52f);
+                    const D2D1_POINT_2F p1 = D2D1::Point2F(br.left + box * 0.43f, br.top + box * 0.74f);
+                    const D2D1_POINT_2F p2 = D2D1::Point2F(br.left + box * 0.80f, br.top + box * 0.28f);
+                    dc_rt_->DrawLine(p0, p1, solid_brush_.Get(), sw, round_stroke_.Get());
+                    dc_rt_->DrawLine(p1, p2, solid_brush_.Get(), sw, round_stroke_.Get());
                 }
-                draw_dwrite_text(
+                draw_text(
                     dc_rt_.Get(),
-                    dwrite_factory_.Get(),
-                    ui_font_family_,
                     item.label,
                     pt_px(9.3f),
                     DWRITE_FONT_WEIGHT_NORMAL,
                     D2D1::RectF(br.right + rf(sx(9)), r.top, r.right, r.bottom),
-                    hot ? col_text : rgba(232, 238, 248, 1.0f),
+                    lerp_color(rgba(232, 238, 248, 1.0f), col_text, ht),
                     DWRITE_TEXT_ALIGNMENT_LEADING
                 );
             } else if (item.kind == ItemKind::Toggle) {
-                const float tw = rf(sx(32));
-                const float th = rf(sx(17));
+                const float tt = get_anim_value(toggle_anim_, item.id, item.checked ? 1.0f : 0.0f);
+                const float tw = rf(sx(34));
+                const float th = rf(sx(18));
                 const float ty = r.top + ((r.bottom - r.top) - th) * 0.5f;
                 const D2D1_RECT_F tr = D2D1::RectF(r.left, ty, r.left + tw, ty + th);
-                fill_rounded_box(
-                    dc_rt_.Get(),
-                    tr,
-                    th * 0.5f,
-                    item.checked ? col_accent : rgba(46, 54, 70, 0.90f),
-                    (hot || item.checked) ? col_accent : rgba(255, 255, 255, 0.30f)
-                );
+                const D2D1_COLOR_F track_fill = lerp_color(rgba(46, 54, 70, 0.90f), col_accent, tt);
+                const D2D1_COLOR_F track_border = lerp_color(rgba(255, 255, 255, 0.30f), col_accent, std::max(ht, tt));
+                fill_box(dc_rt_.Get(), tr, th * 0.5f, track_fill, track_border);
+
                 const float knob_r = (th - rf(sx(5))) * 0.5f;
-                const float kx = item.checked ? (tr.right - rf(sx(3)) - knob_r) : (tr.left + rf(sx(3)) + knob_r);
+                const float kx_off = tr.left + rf(sx(3)) + knob_r;
+                const float kx_on = tr.right - rf(sx(3)) - knob_r;
+                const float kx = kx_off + (kx_on - kx_off) * tt;
                 const float ky = (tr.top + tr.bottom) * 0.5f;
-                ComPtr<ID2D1SolidColorBrush> knob_brush;
-                if (SUCCEEDED(dc_rt_->CreateSolidColorBrush(rgba(248, 250, 255, 1.0f), &knob_brush))) {
-                    dc_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), knob_r, knob_r), knob_brush.Get());
-                }
-                draw_dwrite_text(
+                solid_brush_->SetColor(rgba(248, 250, 255, 1.0f));
+                dc_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), knob_r, knob_r), solid_brush_.Get());
+
+                draw_text(
                     dc_rt_.Get(),
-                    dwrite_factory_.Get(),
-                    ui_font_family_,
                     item.label,
                     pt_px(9.1f),
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     D2D1::RectF(tr.right + rf(sx(9)), r.top, r.right, r.bottom),
-                    hot ? col_text : rgba(236, 241, 250, 1.0f),
+                    lerp_color(rgba(236, 241, 250, 1.0f), col_text, ht),
                     DWRITE_TEXT_ALIGNMENT_LEADING
                 );
             }
         }
 
         if (dc_rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+            solid_brush_.Reset();
             dc_rt_.Reset();
         }
     }
 
-    BitBlt(hdc, 0, 0, w, h, mem_dc.get(), 0, 0, SRCCOPY);
-    SelectObject(mem_dc.get(), old_bmp);
+    BitBlt(hdc, 0, 0, w, h, back_dc_, 0, 0, SRCCOPY);
 }
 
 void MainWindow::paint_status_bar(ID2D1RenderTarget* rt, int w) {
@@ -1873,17 +2161,13 @@ void MainWindow::paint_status_bar(ID2D1RenderTarget* rt, int w) {
     const float foot_y = rf(sx(638));
     const float foot_h = rf(sx(20));
     const float sdot_r = rf(sx(7)) * 0.5f;
-    ComPtr<ID2D1SolidColorBrush> sdot_brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(status_is_alert_ ? col_warn : col_ok, &sdot_brush))) {
-        rt->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(rf(pad) + sdot_r + 1.0f, foot_y + foot_h * 0.5f), sdot_r, sdot_r),
-            sdot_brush.Get()
-        );
-    }
-    draw_dwrite_text(
+    solid_brush_->SetColor(status_is_alert_ ? col_warn : col_ok);
+    rt->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(rf(pad) + sdot_r + 1.0f, foot_y + foot_h * 0.5f), sdot_r, sdot_r),
+        solid_brush_.Get()
+    );
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         status_line_,
         pt_px(8.5f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -1900,7 +2184,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     };
 
     const int pad = sx(20);
-    const float card_r = rf(sx(12));
+    const float card_r = rf(sx(14));
     const D2D1_COLOR_F col_card = rgba(26, 30, 40, mica_enabled_ ? 0.86f : 0.96f);
     const D2D1_COLOR_F col_card_border = rgba(255, 255, 255, 0.13f);
     const D2D1_COLOR_F col_text = rgba(246, 249, 254, 1.0f);
@@ -1912,9 +2196,14 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     const D2D1_COLOR_F col_track = rgba(16, 20, 28, 0.92f);
     const D2D1_COLOR_F col_warn = rgba(244, 182, 68, 1.0f);
 
+    const float in_pad = rf(sx(16));
+    const float card_in_w = rf(w - pad * 2) - in_pad * 2.0f;
+    const float col_gap = rf(sx(14));
+    const float col_w = (card_in_w - col_gap) * 0.5f;
+
     // Hero telemetry card.
     const D2D1_RECT_F hero = D2D1::RectF(rf(pad), rf(sx(68)), rf(w - pad), rf(sx(230)));
-    fill_rounded_box(rt, hero, card_r, col_card, col_card_border);
+    fill_box(rt, hero, card_r, col_card, col_card_border);
 
     // Circular memory ring gauge.
     const float ring_r = rf(sx(38));
@@ -1922,10 +2211,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     const float ring_cy = hero.top + rf(sx(56));
     const float ring_thick = rf(sx(7));
 
-    ComPtr<ID2D1SolidColorBrush> track_brush;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(col_track, &track_brush))) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ring_cx, ring_cy), ring_r, ring_r), track_brush.Get(), ring_thick);
-    }
+    solid_brush_->SetColor(col_track);
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ring_cx, ring_cy), ring_r, ring_r), solid_brush_.Get(), ring_thick);
 
     const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
     const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
@@ -1939,30 +2226,28 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     draw_gauge_arc(
         d2d_factory_.Get(),
         rt,
+        solid_brush_.Get(),
         round_stroke_.Get(),
         ring_cx,
         ring_cy,
         ring_r,
         ring_thick,
-        snap_.memory_load_percent,
+        anim_load_percent_,
         ring_col
     );
 
-    draw_dwrite_text(
+    const uint32_t display_pct = static_cast<uint32_t>(std::lround(std::clamp(anim_load_percent_, 0.0f, 100.0f)));
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
-        std::format(L"{}%", snap_.memory_load_percent),
+        std::format(L"{}%", display_pct),
         pt_px(16.5f),
         DWRITE_FONT_WEIGHT_BOLD,
         D2D1::RectF(ring_cx - ring_r, ring_cy - rf(sx(20)), ring_cx + ring_r, ring_cy + rf(sx(4))),
         col_text,
         DWRITE_TEXT_ALIGNMENT_CENTER
     );
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"Memory",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -1972,9 +2257,9 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     );
 
     // Physical memory metrics + 60-second sparkline (right of gauge).
-    const float info_x = hero.left + rf(sx(118));
+    const float info_x = hero.left + rf(sx(116));
     const float spark_w = rf(sx(112));
-    const float spark_r = hero.right - rf(sx(16));
+    const float spark_r = hero.right - in_pad;
     const float spark_l = spark_r - spark_w;
     const float info_r = spark_l - rf(sx(10));
 
@@ -1983,10 +2268,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
             ? (snap_.total_phys_bytes - snap_.avail_phys_bytes)
             : 0;
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         std::format(
             L"{} of {} Used",
             MemoryEngine::format_bytes(used_phys),
@@ -1999,10 +2282,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         std::format(L"Available: {}", MemoryEngine::format_bytes(snap_.avail_phys_bytes)),
         pt_px(9.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2014,10 +2295,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     const std::wstring cache_str = snap_.has_file_cache
         ? std::format(L"File Cache: {}", MemoryEngine::format_bytes(snap_.file_cache_bytes))
         : L"File Cache: Unavailable";
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         cache_str,
         pt_px(9.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2026,10 +2305,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         std::format(
             L"Reclaimed: {} session ({} total)",
             MemoryEngine::format_bytes(session_reclaimed_bytes_),
@@ -2045,21 +2322,23 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
     draw_sparkline(
         d2d_factory_.Get(),
         rt,
+        solid_brush_.Get(),
         round_stroke_.Get(),
-        D2D1::RectF(spark_l, hero.top + rf(sx(18)), spark_r, hero.top + rf(sx(72))),
+        D2D1::RectF(spark_l, hero.top + rf(sx(16)), spark_r, hero.top + rf(sx(72))),
+        rf(sx(8)),
         load_history_,
         ring_col
     );
 
-    // Segmented kernel memory pill bar.
+    // Segmented kernel memory pill bar (unified 16px inner padding + smooth ratio animation).
     const D2D1_RECT_F bar_rc = D2D1::RectF(
-        hero.left + rf(sx(18)),
+        hero.left + in_pad,
         hero.top + rf(sx(106)),
-        hero.right - rf(sx(18)),
+        hero.right - in_pad,
         hero.top + rf(sx(116))
     );
     const float bar_r = (bar_rc.bottom - bar_rc.top) * 0.5f;
-    fill_rounded_box(rt, bar_rc, bar_r, col_track, rgba(255, 255, 255, 0.08f), 1.0f);
+    fill_box(rt, bar_rc, bar_r, col_track, rgba(255, 255, 255, 0.08f), 1.0f);
 
     if (snap_.total_phys_bytes > 0) {
         ComPtr<ID2D1RoundedRectangleGeometry> bar_geom;
@@ -2069,45 +2348,36 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
             rt->PushLayer(D2D1::LayerParameters(bar_rc, bar_geom.Get()), bar_layer.Get());
             float bx = bar_rc.left;
             const float bar_w = bar_rc.right - bar_rc.left;
-            const auto draw_seg = [&](uint64_t bytes, D2D1_COLOR_F col) {
-                const float seg_w = static_cast<float>(
-                    (static_cast<double>(bytes) / static_cast<double>(snap_.total_phys_bytes)) *
-                    static_cast<double>(bar_w)
-                );
+            const auto draw_seg = [&](float ratio, D2D1_COLOR_F col) {
+                const float seg_w = ratio * bar_w;
                 const float max_w = std::max(0.0f, bar_rc.right - bx);
                 const float sw = std::clamp(seg_w, 0.0f, max_w);
                 if (sw <= 0.25f) {
                     return;
                 }
-                ComPtr<ID2D1SolidColorBrush> sb;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(col, &sb))) {
-                    rt->FillRectangle(D2D1::RectF(bx, bar_rc.top, bx + sw, bar_rc.bottom), sb.Get());
-                }
+                solid_brush_->SetColor(col);
+                rt->FillRectangle(D2D1::RectF(bx, bar_rc.top, bx + sw, bar_rc.bottom), solid_brush_.Get());
                 bx += sw;
             };
-            draw_seg(snap_.active_bytes, col_active);
-            draw_seg(snap_.modified_bytes, col_modified);
-            draw_seg(snap_.standby_bytes, col_standby);
+            draw_seg(anim_active_ratio_, col_active);
+            draw_seg(anim_modified_ratio_, col_modified);
+            draw_seg(anim_standby_ratio_, col_standby);
             rt->PopLayer();
         }
     }
 
-    // 2x2 Full-text kernel legend.
-    const float leg_x0 = hero.left + rf(sx(18));
-    const float leg_mid = (hero.left + hero.right) * 0.5f + rf(sx(6));
+    // 2x2 Kernel legend aligned to the shared 2-column grid.
+    const float leg_x0 = hero.left + in_pad;
+    const float leg_x1 = leg_x0 + col_w + col_gap;
     const float leg_y0 = hero.top + rf(sx(123));
-    const float leg_y1 = hero.top + rf(sx(142));
+    const float leg_y1 = hero.top + rf(sx(141));
     const float dot_r = rf(sx(4));
 
     const auto draw_legend = [&](float lx, float ly, float rx, D2D1_COLOR_F dot, const std::wstring& txt) {
-        ComPtr<ID2D1SolidColorBrush> db;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(dot, &db))) {
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx + dot_r, ly + rf(sx(8))), dot_r, dot_r), db.Get());
-        }
-        draw_dwrite_text(
+        solid_brush_->SetColor(dot);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx + dot_r, ly + rf(sx(8))), dot_r, dot_r), solid_brush_.Get());
+        draw_text(
             rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
             txt,
             pt_px(8.5f),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2117,60 +2387,54 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
         );
     };
 
-    draw_legend(leg_x0, leg_y0, leg_mid - rf(sx(8)), col_active,
+    draw_legend(leg_x0, leg_y0, leg_x0 + col_w, col_active,
                 L"Active Memory: " + MemoryEngine::format_bytes(snap_.active_bytes));
-    draw_legend(leg_mid, leg_y0, hero.right - rf(sx(16)), col_standby,
+    draw_legend(leg_x1, leg_y0, hero.right - in_pad, col_standby,
                 L"Standby Memory: " + MemoryEngine::format_bytes(snap_.standby_bytes));
-    draw_legend(leg_x0, leg_y1, leg_mid - rf(sx(8)), col_modified,
+    draw_legend(leg_x0, leg_y1, leg_x0 + col_w, col_modified,
                 L"Modified Memory: " + MemoryEngine::format_bytes(snap_.modified_bytes));
-    draw_legend(leg_mid, leg_y1, hero.right - rf(sx(16)), col_free_dot,
+    draw_legend(leg_x1, leg_y1, hero.right - in_pad, col_free_dot,
                 L"Free and Zeroed: " + MemoryEngine::format_bytes(snap_.free_zero_bytes));
 
     // Top Memory Processes card.
-    const D2D1_RECT_F proc_card = D2D1::RectF(rf(pad), rf(sx(292)), rf(w - pad), rf(sx(402)));
-    fill_rounded_box(rt, proc_card, card_r, col_card, col_card_border);
+    const D2D1_RECT_F proc_card = D2D1::RectF(rf(pad), rf(sx(290)), rf(w - pad), rf(sx(402)));
+    fill_box(rt, proc_card, card_r, col_card, col_card_border);
 
     const std::wstring proc_hdr = config_.deep_clean.excluded_processes.empty()
         ? L"TOP MEMORY PROCESSES"
         : std::format(L"TOP MEMORY PROCESSES  ({} PROTECTED)", config_.deep_clean.excluded_processes.size());
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         proc_hdr,
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(proc_card.left + rf(sx(16)), proc_card.top + rf(sx(9)), proc_card.right - rf(sx(16)), proc_card.top + rf(sx(25))),
+        D2D1::RectF(proc_card.left + in_pad, proc_card.top + rf(sx(10)), proc_card.right - in_pad, proc_card.top + rf(sx(26))),
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
     if (top_processes_.empty()) {
-        draw_dwrite_text(
+        draw_text(
             rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
             L"Process working set list unavailable.",
             pt_px(8.8f),
             DWRITE_FONT_WEIGHT_NORMAL,
-            D2D1::RectF(proc_card.left + rf(sx(16)), proc_card.top + rf(sx(34)), proc_card.right - rf(sx(16)), proc_card.bottom - rf(sx(10))),
+            D2D1::RectF(proc_card.left + in_pad, proc_card.top + rf(sx(34)), proc_card.right - in_pad, proc_card.bottom - rf(sx(10))),
             col_sub,
             DWRITE_TEXT_ALIGNMENT_LEADING
         );
     } else {
-        const float px_left = proc_card.left + rf(sx(16));
-        const float px_mem_r = proc_card.right - rf(sx(146));
+        const float px_left = proc_card.left + in_pad;
+        const float px_mem_r = proc_card.right - in_pad - rf(sx(132));
         const float px_name_r = px_mem_r - rf(sx(72));
-        const int py0 = sx(323);
-        const int pstep = sx(25);
+        const int py0 = sx(321);
+        const int pstep = sx(26);
 
         for (size_t i = 0; i < top_processes_.size() && i < kMaxTopProcesses; ++i) {
             const float y0 = rf(py0 + static_cast<int>(i) * pstep);
-            const float y1 = y0 + rf(sx(20));
-            draw_dwrite_text(
+            const float y1 = y0 + rf(sx(21));
+            draw_text(
                 rt,
-                dwrite_factory_.Get(),
-                ui_font_family_,
                 top_processes_[i].name,
                 pt_px(9.0f),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -2178,10 +2442,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
                 col_text,
                 DWRITE_TEXT_ALIGNMENT_LEADING
             );
-            draw_dwrite_text(
+            draw_text(
                 rt,
-                dwrite_factory_.Get(),
-                ui_font_family_,
                 MemoryEngine::format_bytes(top_processes_[i].working_set_bytes),
                 pt_px(8.8f),
                 DWRITE_FONT_WEIGHT_NORMAL,
@@ -2194,22 +2456,20 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
 
     // Deep Clean Targets card.
     const D2D1_RECT_F deep_card = D2D1::RectF(rf(pad), rf(sx(412)), rf(w - pad), rf(sx(524)));
-    fill_rounded_box(rt, deep_card, card_r, col_card, col_card_border);
-    draw_dwrite_text(
+    fill_box(rt, deep_card, card_r, col_card, col_card_border);
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"DEEP CLEAN TARGETS",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(deep_card.left + rf(sx(16)), deep_card.top + rf(sx(10)), deep_card.right - rf(sx(16)), deep_card.top + rf(sx(26))),
+        D2D1::RectF(deep_card.left + in_pad, deep_card.top + rf(sx(10)), deep_card.right - in_pad, deep_card.top + rf(sx(26))),
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
     // Smart Auto-Clean card.
     const D2D1_RECT_F auto_card = D2D1::RectF(rf(pad), rf(sx(534)), rf(w - pad), rf(sx(630)));
-    fill_rounded_box(rt, auto_card, card_r, col_card, col_card_border);
+    fill_box(rt, auto_card, card_r, col_card, col_card_border);
 
     const std::wstring thresh_str = std::format(
         L"Triggers at {}% Memory or {} MB Standby  •  {} seconds cooldown",
@@ -2217,26 +2477,22 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w, int h) {
         config_.auto_standby_mb_threshold,
         config_.auto_cooldown_seconds
     );
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         thresh_str,
         pt_px(8.5f),
         DWRITE_FONT_WEIGHT_NORMAL,
-        D2D1::RectF(auto_card.left + rf(sx(16)), rf(sx(572)), auto_card.right - rf(sx(16)), rf(sx(590))),
+        D2D1::RectF(auto_card.left + in_pad, rf(sx(571)), auto_card.right - in_pad, rf(sx(589))),
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"Automatic Updates",
         pt_px(8.5f),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        D2D1::RectF(auto_card.left + rf(sx(16)), rf(sx(596)), auto_card.left + rf(sx(176)), rf(sx(622))),
+        D2D1::RectF(auto_card.left + in_pad, rf(sx(595)), auto_card.left + rf(sx(176)), rf(sx(621))),
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2251,7 +2507,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     };
 
     const int pad = sx(20);
-    const float card_r = rf(sx(12));
+    const float card_r = rf(sx(14));
     const D2D1_COLOR_F col_card = rgba(26, 30, 40, mica_enabled_ ? 0.88f : 0.97f);
     const D2D1_COLOR_F col_card_border = rgba(255, 255, 255, 0.14f);
     const D2D1_COLOR_F col_text = rgba(246, 249, 254, 1.0f);
@@ -2262,16 +2518,14 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     const float in_r = rf(w - pad - sx(16));
 
     // Card 1: Smart Auto-Clean Thresholds.
-    const D2D1_RECT_F thresh_card = D2D1::RectF(rf(pad), rf(sx(66)), rf(w - pad), rf(sx(206)));
-    fill_rounded_box(rt, thresh_card, card_r, col_card, col_card_border);
-    draw_dwrite_text(
+    const D2D1_RECT_F thresh_card = D2D1::RectF(rf(pad), rf(sx(68)), rf(w - pad), rf(sx(206)));
+    fill_box(rt, thresh_card, card_r, col_card, col_card_border);
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"SMART AUTO-CLEAN THRESHOLDS",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(in_l, thresh_card.top + rf(sx(8)), in_r, thresh_card.top + rf(sx(24))),
+        D2D1::RectF(in_l, thresh_card.top + rf(sx(9)), in_r, thresh_card.top + rf(sx(25))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2293,16 +2547,14 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
     const float val_w = rf(sx(74));
     const float val_r = in_r - step_w;
     const float val_l = val_r - val_w;
-    const int row_y0 = sx(92);
-    const int row_step = sx(27);
+    const int row_y0 = sx(94);
+    const int row_step = sx(26);
 
     for (int i = 0; i < 4; ++i) {
         const float y0 = rf(row_y0 + i * row_step);
         const float y1 = y0 + rf(sx(22));
-        draw_dwrite_text(
+        draw_text(
             rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
             row_labels[i],
             pt_px(9.2f),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2310,10 +2562,8 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
             col_text,
             DWRITE_TEXT_ALIGNMENT_LEADING
         );
-        draw_dwrite_text(
+        draw_text(
             rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
             row_values[i],
             pt_px(9.0f),
             DWRITE_FONT_WEIGHT_BOLD,
@@ -2325,23 +2575,19 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
 
     // Card 2: Startup, Behavior & Global Shortcut.
     const D2D1_RECT_F gen_card = D2D1::RectF(rf(pad), rf(sx(214)), rf(w - pad), rf(sx(388)));
-    fill_rounded_box(rt, gen_card, card_r, col_card, col_card_border);
-    draw_dwrite_text(
+    fill_box(rt, gen_card, card_r, col_card, col_card_border);
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"STARTUP, BEHAVIOR AND GLOBAL SHORTCUT",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(in_l, gen_card.top + rf(sx(8)), in_r, gen_card.top + rf(sx(24))),
+        D2D1::RectF(in_l, gen_card.top + rf(sx(9)), in_r, gen_card.top + rf(sx(25))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"Global Safe-Clean Shortcut",
         pt_px(9.2f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2352,24 +2598,27 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
 
     // Card 3: Deep Clean Process Exclusions.
     const D2D1_RECT_F excl_card = D2D1::RectF(rf(pad), rf(sx(396)), rf(w - pad), rf(sx(500)));
-    fill_rounded_box(rt, excl_card, card_r, col_card, col_card_border);
-    draw_dwrite_text(
+    fill_box(rt, excl_card, card_r, col_card, col_card_border);
+
+    const std::wstring excl_hdr = (config_.deep_clean.excluded_processes.size() > kMaxExclusionChips)
+        ? std::format(
+              L"DEEP CLEAN EXCLUSIONS (+{} MORE IN INI)",
+              config_.deep_clean.excluded_processes.size() - kMaxExclusionChips
+          )
+        : L"DEEP CLEAN PROCESS EXCLUSIONS (CLICK CHIP TO REMOVE)";
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
-        L"DEEP CLEAN PROCESS EXCLUSIONS (CLICK CHIP TO REMOVE)",
+        excl_hdr,
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(in_l, excl_card.top + rf(sx(10)), in_r - rf(sx(94)), excl_card.top + rf(sx(26))),
+        D2D1::RectF(in_l, excl_card.top + rf(sx(10)), in_r - rf(sx(90)), excl_card.top + rf(sx(26))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
     if (config_.deep_clean.excluded_processes.empty()) {
-        draw_dwrite_text(
+        draw_text(
             rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
             L"No excluded processes. Use Protect on the Dashboard or edit RamBai.ini.",
             pt_px(8.7f),
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -2379,28 +2628,13 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true
         );
-    } else if (config_.deep_clean.excluded_processes.size() > kMaxExclusionChips) {
-        const size_t extra = config_.deep_clean.excluded_processes.size() - kMaxExclusionChips;
-        draw_dwrite_text(
-            rt,
-            dwrite_factory_.Get(),
-            ui_font_family_,
-            std::format(L"+{} more in RamBai.ini", extra),
-            pt_px(8.0f),
-            DWRITE_FONT_WEIGHT_NORMAL,
-            D2D1::RectF(in_l, rf(sx(484)), in_r, rf(sx(498))),
-            col_sub,
-            DWRITE_TEXT_ALIGNMENT_TRAILING
-        );
     }
 
     // Card 4: Reclaimed Memory Statistics.
     const D2D1_RECT_F stat_card = D2D1::RectF(rf(pad), rf(sx(510)), rf(w - pad), rf(sx(578)));
-    fill_rounded_box(rt, stat_card, card_r, col_card, col_card_border);
-    draw_dwrite_text(
+    fill_box(rt, stat_card, card_r, col_card, col_card_border);
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"RECLAIMED MEMORY STATISTICS",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
@@ -2416,10 +2650,8 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w, int h) {
         MemoryEngine::format_bytes(config_.lifetime_reclaimed_bytes),
         config_.lifetime_clean_count
     );
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         stats_summary,
         pt_px(8.9f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2438,7 +2670,7 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
     };
 
     const int pad = sx(20);
-    const float card_r = rf(sx(12));
+    const float card_r = rf(sx(14));
     const D2D1_COLOR_F col_card = rgba(26, 30, 40, mica_enabled_ ? 0.88f : 0.97f);
     const D2D1_COLOR_F col_card_border = rgba(255, 255, 255, 0.14f);
     const D2D1_COLOR_F col_text = rgba(246, 249, 254, 1.0f);
@@ -2447,17 +2679,15 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
 
     // Card 1: App identity & creators.
     const D2D1_RECT_F id_card = D2D1::RectF(rf(pad), rf(sx(68)), rf(w - pad), rf(sx(168)));
-    fill_rounded_box(rt, id_card, card_r, col_card, col_card_border);
+    fill_box(rt, id_card, card_r, col_card, col_card_border);
 
     const float big_logo = rf(sx(62));
-    draw_rambai_logo(rt, id_card.left + rf(sx(18)), id_card.top + rf(sx(19)), big_logo, true, col_accent);
+    draw_rambai_logo(rt, solid_brush_.Get(), id_card.left + rf(sx(18)), id_card.top + rf(sx(19)), big_logo, 1.0f, col_accent);
 
     const float tx = id_card.left + rf(sx(96));
     const float tr = id_card.right - rf(sx(16));
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"RamBai — Native Windows Memory Cleaner",
         pt_px(12.0f),
         DWRITE_FONT_WEIGHT_BOLD,
@@ -2465,10 +2695,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
         col_text,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         std::format(L"Version {}  •  64-Bit Windows 10 and Windows 11", kAppVersionW),
         pt_px(9.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2476,10 +2704,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"Created by leebayouk and Gemini",
         pt_px(9.5f),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -2490,12 +2716,10 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
 
     // Card 2: How this application runs.
     const D2D1_RECT_F how_card = D2D1::RectF(rf(pad), rf(sx(180)), rf(w - pad), rf(sx(396)));
-    fill_rounded_box(rt, how_card, card_r, col_card, col_card_border);
+    fill_box(rt, how_card, card_r, col_card, col_card_border);
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"HOW THIS APPLICATION RUNS",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
@@ -2510,10 +2734,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
         L"• Deep Clean and Process Protection: Empties working sets while skipping whitelisted executables and the active foreground application, flushes modified pages, trims system caches, and clears standby memory.\n"
         L"• Smart Auto-Clean and Elevated Startup: Monitors memory pressure automatically, pauses in fullscreen games, and supports UAC-free Task Scheduler logon startup.";
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         how_body,
         pt_px(8.9f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2526,12 +2748,10 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
 
     // Card 3: What it was made of.
     const D2D1_RECT_F tech_card = D2D1::RectF(rf(pad), rf(sx(408)), rf(w - pad), rf(sx(574)));
-    fill_rounded_box(rt, tech_card, card_r, col_card, col_card_border);
+    fill_box(rt, tech_card, card_r, col_card, col_card_border);
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         L"WHAT IT WAS MADE OF",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
@@ -2545,10 +2765,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
         L"• Graphics: Direct2D vector rendering, DirectWrite typography, live Windows accent synchronization, and native Windows 11 Dark Mica backdrop.\n"
         L"• System and Automation: Windows NT Kernel Memory APIs, Task Scheduler 2.0 COM API, WinHTTP, and SHA-256 verification via Windows Cryptography.";
 
-    draw_dwrite_text(
+    draw_text(
         rt,
-        dwrite_factory_.Get(),
-        ui_font_family_,
         tech_body,
         pt_px(8.9f),
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2558,6 +2776,8 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w, int h) {
         DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
         true
     );
+
+    paint_status_bar(rt, w);
 }
 
 LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2625,6 +2845,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_TIMER:
             if (wparam == kTimerRefreshId) {
                 refresh_telemetry();
+            } else if (wparam == kTimerAnimId) {
+                step_animations();
             }
             return 0;
 
@@ -2644,6 +2866,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (view_ != ViewMode::Dashboard) {
                     switch_view(ViewMode::Dashboard);
                 } else {
+                    stop_anim_timer();
                     ShowWindow(hwnd_, SW_HIDE);
                     trim_self_working_set();
                 }
@@ -2662,9 +2885,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             break;
 
         case WM_SETCURSOR:
-            if (LOWORD(lparam) == HTCLIENT && hovered_id_ != ControlId::None) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                return TRUE;
+            if (LOWORD(lparam) == HTCLIENT) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt) && hit_test(pt) != ControlId::None) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
             }
             break;
 
@@ -2689,6 +2915,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             const ControlId hit = hit_test(pt);
             if (hit != hovered_id_) {
                 hovered_id_ = hit;
+                ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
@@ -2696,9 +2923,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_MOUSELEAVE:
             mouse_tracked_ = false;
-            pressed_id_ = ControlId::None;
             if (hovered_id_ != ControlId::None) {
                 hovered_id_ = ControlId::None;
+                ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
@@ -2711,33 +2938,54 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             } else {
                 pressed_id_ = hit;
+                SetCapture(hwnd_);
+                ensure_anim_timer();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
+            if (GetCapture() == hwnd_) {
+                ReleaseCapture();
+            }
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
             const ControlId hit = hit_test(pt);
             const ControlId pressed = pressed_id_;
             pressed_id_ = ControlId::None;
+            ensure_anim_timer();
             if (hit != ControlId::None && hit == pressed) {
                 handle_click(hit);
+            } else {
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
 
+        case WM_CAPTURECHANGED:
+            if (pressed_id_ != ControlId::None) {
+                pressed_id_ = ControlId::None;
+                ensure_anim_timer();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
+            const int new_w = suggested->right - suggested->left;
+            const int new_h = suggested->bottom - suggested->top;
             SetWindowPos(
                 hwnd_,
                 nullptr,
                 suggested->left,
                 suggested->top,
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
+                new_w,
+                new_h,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
+            text_formats_.clear();
+            update_window_region(new_w, new_h);
             tray_.refresh_icon();
             rebuild_layout();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2787,6 +3035,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 execute_clean(make_safe_options(), L"System Tray Quick Clean");
             } else if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
                 if (IsWindowVisible(hwnd_)) {
+                    stop_anim_timer();
                     ShowWindow(hwnd_, SW_HIDE);
                     trim_self_working_set();
                 } else {
@@ -2794,6 +3043,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     SetForegroundWindow(hwnd_);
                     refresh_top_processes();
                     rebuild_layout();
+                    sync_animation_targets(true);
                     refresh_telemetry();
                 }
             } else if (lparam == WM_RBUTTONUP) {
@@ -2814,6 +3064,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             switch (LOWORD(wparam)) {
                 case kCmdShowHide:
                     if (IsWindowVisible(hwnd_)) {
+                        stop_anim_timer();
                         ShowWindow(hwnd_, SW_HIDE);
                         trim_self_working_set();
                     } else {
@@ -2821,6 +3072,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                         SetForegroundWindow(hwnd_);
                         refresh_top_processes();
                         rebuild_layout();
+                        sync_animation_targets(true);
                         refresh_telemetry();
                     }
                     break;
@@ -2855,6 +3107,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_CLOSE:
             if (config_.minimize_on_close) {
+                stop_anim_timer();
                 ShowWindow(hwnd_, SW_HIDE);
                 trim_self_working_set();
             } else {
@@ -2868,9 +3121,13 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 update_bridge_->hwnd = nullptr;
             }
             KillTimer(hwnd_, kTimerRefreshId);
+            stop_anim_timer();
             UnregisterHotKey(hwnd_, kHotkeyId);
             tray_.destroy();
+            text_formats_.clear();
+            solid_brush_.Reset();
             dc_rt_.Reset();
+            release_backbuffer();
             PostQuitMessage(0);
             return 0;
         }
