@@ -69,6 +69,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
+    if (cleanup_pid != 0) {
+        if (HANDLE old_proc = OpenProcess(SYNCHRONIZE, FALSE, cleanup_pid)) {
+            WaitForSingleObject(old_proc, 5000);
+            CloseHandle(old_proc);
+        }
+    }
+
     rambai::cleanup_stale_update_files(cleanup_pid);
 
     rambai::MemoryEngine engine;
@@ -89,6 +96,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
+    if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS && cleanup_pid != 0) {
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            CloseHandle(single_instance);
+            Sleep(100);
+            single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
+            if (single_instance && GetLastError() != ERROR_ALREADY_EXISTS) {
+                break;
+            }
+        }
+    }
     if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
             ShowWindow(existing, SW_SHOW);

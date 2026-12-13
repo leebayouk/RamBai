@@ -2959,13 +2959,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd_) {
-                ReleaseCapture();
-            }
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
             const ControlId hit = hit_test(pt);
             const ControlId pressed = pressed_id_;
             pressed_id_ = ControlId::None;
+            hovered_id_ = hit;
+            if (GetCapture() == hwnd_) {
+                ReleaseCapture();
+            }
             ensure_anim_timer();
             if (hit != ControlId::None && hit == pressed) {
                 handle_click(hit);
