@@ -8,11 +8,31 @@
 #include <objbase.h>
 #include <shellapi.h>
 
-#include <cstdlib>
 #include <cwchar>
 #include <string_view>
 
 namespace {
+
+class ScopedHandle {
+public:
+    explicit ScopedHandle(HANDLE h = nullptr) noexcept : handle_(h) {}
+    ~ScopedHandle() noexcept { reset(); }
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+    void reset(HANDLE h = nullptr) noexcept {
+        if (handle_ && handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+        }
+        handle_ = h;
+    }
+
+    [[nodiscard]] HANDLE get() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE handle_ = nullptr;
+};
 
 class ComSession {
 public:
@@ -70,9 +90,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     if (cleanup_pid != 0) {
-        if (HANDLE old_proc = OpenProcess(SYNCHRONIZE, FALSE, cleanup_pid)) {
-            WaitForSingleObject(old_proc, 5000);
-            CloseHandle(old_proc);
+        if (ScopedHandle old_proc(OpenProcess(SYNCHRONIZE, FALSE, cleanup_pid)); old_proc) {
+            WaitForSingleObject(old_proc.get(), 5000);
         }
     }
 
@@ -95,48 +114,38 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         force_minimized = true;
     }
 
-    HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
-    if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS && cleanup_pid != 0) {
+    ScopedHandle single_instance(CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex"));
+    DWORD mutex_err = GetLastError();
+    if (single_instance && mutex_err == ERROR_ALREADY_EXISTS && cleanup_pid != 0) {
         for (int attempt = 0; attempt < 25; ++attempt) {
-            CloseHandle(single_instance);
+            single_instance.reset();
             Sleep(100);
-            single_instance = CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex");
-            if (single_instance && GetLastError() != ERROR_ALREADY_EXISTS) {
+            single_instance.reset(CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex"));
+            mutex_err = GetLastError();
+            if (single_instance && mutex_err != ERROR_ALREADY_EXISTS) {
                 break;
             }
         }
     }
-    if (single_instance && GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (single_instance && mutex_err == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
-            ShowWindow(existing, SW_SHOW);
+            ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(existing);
         }
-        CloseHandle(single_instance);
         return 0;
     }
 
     ComSession com_session;
 
-    int exit_code = 0;
-    {
-        rambai::MainWindow window(engine, cfg, ini_path);
-        if (!window.create(instance, force_minimized)) {
-            if (single_instance) {
-                CloseHandle(single_instance);
-            }
-            return 1;
-        }
-
-        MSG msg{};
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        exit_code = static_cast<int>(msg.wParam);
+    rambai::MainWindow window(engine, cfg, ini_path);
+    if (!window.create(instance, force_minimized)) {
+        return 1;
     }
 
-    if (single_instance) {
-        CloseHandle(single_instance);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
-    return exit_code;
+    return static_cast<int>(msg.wParam);
 }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cwctype>
 #include <format>
 #include <thread>
@@ -201,33 +202,46 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         record_step(name, st);
     };
 
-    // Run independent cache flushes concurrently while working sets trim.
+    // Overlap independent cache flushes only when multiple stages are active.
+    const bool overlap_caches =
+        options.working_sets || (options.registry_cache && options.system_file_cache);
     nt::NtStatus reg_status = 0;
     nt::NtStatus fc_status = 0;
     std::jthread reg_thread;
     std::jthread fc_thread;
 
+    auto run_reg_cache = [&]() {
+        reg_status = api_.set_sys_info(
+            nt::SystemInformationClass::SystemRegistryReconciliationInformation,
+            nullptr,
+            0
+        );
+    };
+    auto run_file_cache = [&]() {
+        nt::SystemFileCacheInformation sfci{};
+        sfci.minimum_working_set = MAXSIZE_T;
+        sfci.maximum_working_set = MAXSIZE_T;
+        fc_status = api_.set_sys_info(
+            nt::SystemInformationClass::SystemFileCacheInformationEx,
+            &sfci,
+            sizeof(sfci)
+        );
+    };
+
     if (options.registry_cache) {
-        reg_thread = std::jthread([&]() {
-            reg_status = api_.set_sys_info(
-                nt::SystemInformationClass::SystemRegistryReconciliationInformation,
-                nullptr,
-                0
-            );
-        });
+        if (overlap_caches) {
+            reg_thread = std::jthread(run_reg_cache);
+        } else {
+            run_reg_cache();
+        }
     }
 
     if (options.system_file_cache) {
-        fc_thread = std::jthread([&]() {
-            nt::SystemFileCacheInformation sfci{};
-            sfci.minimum_working_set = MAXSIZE_T;
-            sfci.maximum_working_set = MAXSIZE_T;
-            fc_status = api_.set_sys_info(
-                nt::SystemInformationClass::SystemFileCacheInformationEx,
-                &sfci,
-                sizeof(sfci)
-            );
-        });
+        if (overlap_caches) {
+            fc_thread = std::jthread(run_file_cache);
+        } else {
+            run_file_cache();
+        }
     }
 
     bool ws_filtered = false;
@@ -331,12 +345,16 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         }
     }
 
-    if (reg_thread.joinable()) {
-        reg_thread.join();
+    if (options.registry_cache) {
+        if (reg_thread.joinable()) {
+            reg_thread.join();
+        }
         record_step(L"Registry Cache", reg_status);
     }
-    if (fc_thread.joinable()) {
-        fc_thread.join();
+    if (options.system_file_cache) {
+        if (fc_thread.joinable()) {
+            fc_thread.join();
+        }
         record_step(L"System File Cache", fc_status);
     }
     if (options.working_sets) {
@@ -394,16 +412,19 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
     const DWORD self_pid = GetCurrentProcessId();
     const auto pids = enumerate_pids();
 
-    std::vector<ProcessMemoryEntry> entries;
-    entries.reserve(pids.size());
+    struct Candidate {
+        DWORD pid = 0;
+        uint64_t working_set_bytes = 0;
+    };
+
+    std::vector<Candidate> candidates;
+    candidates.reserve(pids.size());
 
     for (DWORD pid : pids) {
         if (pid == 0 || pid == 4 || pid == self_pid) {
             continue;
         }
-        UniqueHandle proc(
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid)
-        );
+        UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
         if (!proc) {
             continue;
         }
@@ -414,28 +435,36 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
             continue;
         }
 
+        candidates.push_back(Candidate{pid, static_cast<uint64_t>(pmc.WorkingSetSize)});
+    }
+
+    const size_t top_window = std::min(candidates.size(), max_count + 4);
+    std::partial_sort(
+        candidates.begin(),
+        candidates.begin() + static_cast<std::ptrdiff_t>(top_window),
+        candidates.end(),
+        [](const Candidate& a, const Candidate& b) {
+            return a.working_set_bytes > b.working_set_bytes;
+        }
+    );
+
+    std::vector<ProcessMemoryEntry> entries;
+    entries.reserve(max_count);
+    for (size_t i = 0; i < top_window && entries.size() < max_count; ++i) {
+        UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, candidates[i].pid));
+        if (!proc) {
+            continue;
+        }
         std::wstring base = query_process_basename(proc.get());
         if (base.empty()) {
             continue;
         }
-
         entries.push_back(ProcessMemoryEntry{
-            pid,
+            candidates[i].pid,
             std::move(base),
-            static_cast<uint64_t>(pmc.WorkingSetSize)
+            candidates[i].working_set_bytes
         });
     }
-
-    const size_t keep = std::min(max_count, entries.size());
-    std::partial_sort(
-        entries.begin(),
-        entries.begin() + static_cast<std::ptrdiff_t>(keep),
-        entries.end(),
-        [](const ProcessMemoryEntry& a, const ProcessMemoryEntry& b) {
-            return a.working_set_bytes > b.working_set_bytes;
-        }
-    );
-    entries.resize(keep);
     return entries;
 }
 
@@ -448,7 +477,7 @@ bool MemoryEngine::trim_process(DWORD pid, int64_t* reclaimed_bytes_out) const n
     }
 
     UniqueHandle proc(
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_SET_QUOTA, FALSE, pid)
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid)
     );
     bool can_read_mem = true;
     if (!proc) {
@@ -555,11 +584,13 @@ std::wstring MemoryEngine::format_bytes(uint64_t bytes) {
 }
 
 std::wstring MemoryEngine::format_signed_mb(int64_t delta_bytes) {
-    const double mb = static_cast<double>(delta_bytes) / (1024.0 * 1024.0);
-    if (mb >= 0.0) {
-        return std::format(L"+{:.0f} MB", mb);
+    const int64_t mb = static_cast<int64_t>(std::llround(
+        static_cast<double>(delta_bytes) / (1024.0 * 1024.0)
+    ));
+    if (mb >= 0) {
+        return std::format(L"+{} MB", mb);
     }
-    return std::format(L"{:.0f} MB", mb);
+    return std::format(L"{} MB", mb);
 }
 
 }  // namespace rambai

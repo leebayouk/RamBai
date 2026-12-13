@@ -1,7 +1,6 @@
 #pragma once
 
 #include "config.hpp"
-#include "gdi_raii.hpp"
 #include "memory_engine.hpp"
 #include "tray_icon.hpp"
 #include "updater.hpp"
@@ -147,9 +146,12 @@ private:
     void refresh_accent_color() noexcept;
     void rebuild_layout();
     void switch_view(ViewMode next_view);
+    [[nodiscard]] bool is_ui_active() const noexcept;
+    void hide_to_tray();
+    void show_from_tray();
     void refresh_telemetry();
     void refresh_top_processes();
-    void evaluate_auto_clean();
+    bool evaluate_auto_clean();
     void sync_animation_targets(bool snap_immediately);
     void ensure_anim_timer();
     void stop_anim_timer() noexcept;
@@ -192,9 +194,9 @@ private:
     void start_update_install();
     void trim_self_working_set() const noexcept;
     void paint(HDC hdc);
-    void paint_dashboard(ID2D1RenderTarget* rt, int w, int h);
-    void paint_settings(ID2D1RenderTarget* rt, int w, int h);
-    void paint_about(ID2D1RenderTarget* rt, int w, int h);
+    void paint_dashboard(ID2D1RenderTarget* rt, int w);
+    void paint_settings(ID2D1RenderTarget* rt, int w);
+    void paint_about(ID2D1RenderTarget* rt, int w);
     void paint_status_bar(ID2D1RenderTarget* rt, int w);
     void handle_click(ControlId id);
     ControlId hit_test(POINT pt) const noexcept;
@@ -219,6 +221,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dc_rt_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solid_brush_;
+    Microsoft::WRL::ComPtr<ID2D1Layer> clip_layer_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     std::unordered_map<TextFormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>, TextFormatKeyHash> text_formats_;
     std::wstring ui_font_family_ = L"Segoe UI";
@@ -258,6 +261,7 @@ private:
     std::shared_ptr<UpdateBridge> update_bridge_ = std::make_shared<UpdateBridge>();
     UpdateInfo pending_update_{};
     bool update_busy_ = false;
+    bool update_installing_ = false;
     bool update_silent_check_ = false;
 
     std::vector<UiItem> items_;
