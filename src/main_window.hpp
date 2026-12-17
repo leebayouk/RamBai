@@ -11,7 +11,6 @@
 #include <wrl/client.h>
 
 #include <chrono>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,9 +42,6 @@ private:
         BtnClose,
         BtnSafeClean,
         BtnDeepClean,
-        BtnProcProtect0,
-        BtnProcProtect1,
-        BtnProcProtect2,
         BtnProcTrim0,
         BtnProcTrim1,
         BtnProcTrim2,
@@ -61,7 +57,6 @@ private:
         BtnOpenIni,
         BtnBackDashboard,
         BtnOpenGitHub,
-        BtnResetStats,
         BtnStepRamMinus,
         BtnStepRamPlus,
         BtnStepStandbyMinus,
@@ -78,24 +73,23 @@ private:
         ChkMinimizeOnClose,
         ChkSyncAccent,
         ChkAutoCheckUpdates,
-        BtnHotkeyCapture,
-        BtnClearExclusions,
-        BtnExclChip0,
-        BtnExclChip1,
-        BtnExclChip2,
-        BtnExclChip3,
-        BtnExclChip4,
-        BtnExclChip5
+        BtnHotkeyCapture
     };
 
     enum class ItemKind : uint8_t {
         Button,
         CompactButton,
-        Chip,
         Checkbox,
         Toggle,
         WindowControl,
         BrandLogo
+    };
+
+    enum class ButtonIcon : uint8_t {
+        None = 0,
+        SafeClean,
+        DeepClean,
+        SettingsGear
     };
 
     struct UiItem {
@@ -106,6 +100,7 @@ private:
         bool is_primary = false;
         bool is_danger_hover = false;
         bool checked = false;
+        ButtonIcon icon = ButtonIcon::None;
     };
 
     struct TextFormatKey {
@@ -183,12 +178,11 @@ private:
         D2D1_COLOR_F border,
         float border_w = 1.0f
     );
+    void draw_divider(ID2D1RenderTarget* rt, float x0, float x1, float y, D2D1_COLOR_F color);
     [[nodiscard]] std::wstring make_tray_tooltip() const;
     [[nodiscard]] CleanOptions make_safe_options() const noexcept;
     void execute_clean(const CleanOptions& opts, const wchar_t* tag);
     void handle_trim_process(size_t index);
-    void handle_toggle_protect_process(size_t index);
-    void handle_remove_exclusion_chip(size_t index);
     bool handle_hotkey_capture(WPARAM vk);
     void start_update_check(bool silent);
     void start_update_install();
@@ -197,7 +191,7 @@ private:
     void paint_dashboard(ID2D1RenderTarget* rt, int w);
     void paint_settings(ID2D1RenderTarget* rt, int w);
     void paint_about(ID2D1RenderTarget* rt, int w);
-    void paint_status_bar(ID2D1RenderTarget* rt, int w);
+    void paint_footer(ID2D1RenderTarget* rt, int w);
     void handle_click(ControlId id);
     ControlId hit_test(POINT pt) const noexcept;
     int sx(int logical_px) const noexcept;
@@ -234,12 +228,10 @@ private:
     int back_h_ = 0;
 
     MemorySnapshot snap_{};
-    std::deque<uint32_t> load_history_;
     std::vector<ProcessMemoryEntry> top_processes_;
     uint64_t session_reclaimed_bytes_ = 0;
     uint32_t session_clean_count_ = 0;
 
-    // Smooth animation state (QPC delta-time damped, auto-stops when settled).
     bool anim_timer_active_ = false;
     bool anim_initialized_ = false;
     LARGE_INTEGER qpc_freq_{};
