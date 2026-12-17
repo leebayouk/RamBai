@@ -30,6 +30,13 @@ constexpr size_t kMaxTopProcesses = 3;
 
 constexpr UINT kMsgUpdateCheckDone = WM_APP + 10;
 constexpr UINT kMsgUpdateInstallDone = WM_APP + 11;
+constexpr UINT kMsgCleanDone = WM_APP + 12;
+
+struct CleanDonePayload {
+    CleanReport report{};
+    MemorySnapshot snap{};
+    std::wstring tag;
+};
 
 constexpr int kLogicalWidth = 480;
 constexpr int kLogicalHeight = 560;
@@ -116,24 +123,12 @@ void draw_rambai_logo(
     const D2D1_RECT_F outer = D2D1::RectF(x + pad, y + pad, x + pad + w, y + pad + w);
     const float cr = s * 0.28f;
 
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, rgba(26, 33, 46, 1.0f)},
-        {1.0f, rgba(13, 17, 25, 1.0f)}
-    };
-    ComPtr<ID2D1GradientStopCollection> stop_coll;
-    ComPtr<ID2D1LinearGradientBrush> bg_brush;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stop_coll)) &&
-        SUCCEEDED(rt->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x + s, y + s)),
-            stop_coll.Get(),
-            &bg_brush
-        ))) {
-        rt->FillRoundedRectangle(D2D1::RoundedRect(outer, cr, cr), bg_brush.Get());
-    }
-
     if (!solid_brush) {
         return;
     }
+
+    solid_brush->SetColor(rgba(18, 24, 35, 1.0f));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(outer, cr, cr), solid_brush);
 
     const D2D1_COLOR_F bright_accent = D2D1::ColorF(
         std::min(1.0f, accent.r + 0.16f),
@@ -318,6 +313,9 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
 }
 
 MainWindow::~MainWindow() {
+    if (clean_thread_.joinable()) {
+        clean_thread_.join();
+    }
     release_backbuffer();
 }
 
@@ -788,11 +786,22 @@ void MainWindow::sync_animation_targets(bool snap_immediately) {
         target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
     }
 
+    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
+    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
+    D2D1_COLOR_F target_state_col = accent_color_;
+    if (snap_.memory_load_percent >= crit_thresh) {
+        target_state_col = rgba(232, 78, 84, 1.0f);
+    } else if (snap_.memory_load_percent >= warn_thresh) {
+        target_state_col = rgba(235, 178, 72, 1.0f);
+    }
+
     if (snap_immediately || !anim_initialized_) {
         anim_load_percent_ = target_load;
         anim_active_ratio_ = target_active;
         anim_modified_ratio_ = target_mod;
         anim_standby_ratio_ = target_standby;
+        anim_state_col_ = target_state_col;
+        clean_flash_ = 0.0f;
         for (const auto& item : items_) {
             const int key = static_cast<int>(item.id);
             if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
@@ -895,10 +904,24 @@ void MainWindow::step_animations() {
         target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
     }
 
+    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
+    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
+    D2D1_COLOR_F target_state_col = accent_color_;
+    if (snap_.memory_load_percent >= crit_thresh) {
+        target_state_col = rgba(232, 78, 84, 1.0f);
+    } else if (snap_.memory_load_percent >= warn_thresh) {
+        target_state_col = rgba(235, 178, 72, 1.0f);
+    }
+
     any_active |= damp_towards(anim_load_percent_, target_load, 8.5f, dt, 0.05f);
     any_active |= damp_towards(anim_active_ratio_, target_active, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(anim_modified_ratio_, target_mod, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(anim_standby_ratio_, target_standby, 9.0f, dt, 0.0005f);
+    any_active |= damp_towards(clean_flash_, 0.0f, 5.5f, dt, 0.005f);
+    any_active |= damp_towards(anim_state_col_.r, target_state_col.r, 8.0f, dt, 0.003f);
+    any_active |= damp_towards(anim_state_col_.g, target_state_col.g, 8.0f, dt, 0.003f);
+    any_active |= damp_towards(anim_state_col_.b, target_state_col.b, 8.0f, dt, 0.003f);
+    anim_state_col_.a = 1.0f;
 
     for (const auto& item : items_) {
         const int key = static_cast<int>(item.id);
@@ -927,6 +950,9 @@ void MainWindow::step_animations() {
 }
 
 void MainWindow::switch_view(ViewMode next_view) {
+    if (hwnd_ && GetCapture() == hwnd_) {
+        ReleaseCapture();
+    }
     view_ = next_view;
     capturing_hotkey_ = false;
     hovered_id_ = ControlId::None;
@@ -1090,7 +1116,7 @@ void MainWindow::rebuild_layout() {
         // Section 2: Deep Clean Targets (2x3 checkboxes).
         const int chk_y0 = sx(228);
         const int chk_h = sx(22);
-        const int chk_step = sx(24);
+        const int chk_step = sx(23);
         auto add_chk = [&](ControlId id, int col, int row, const wchar_t* label, bool checked) {
             const int x = pad + col * (col_w + col_gap);
             const int y = chk_y0 + row * chk_step;
@@ -1184,10 +1210,12 @@ void MainWindow::rebuild_layout() {
     // Dashboard primary actions (Safe Clean & Deep Clean).
     const int btn_y = sx(244);
     const int btn_h = sx(44);
+    const bool safe_cleaning = clean_busy_ && (clean_trigger_btn_ == ControlId::BtnSafeClean);
+    const bool deep_cleaning = clean_busy_ && (clean_trigger_btn_ == ControlId::BtnDeepClean);
     items_.push_back({
         ControlId::BtnSafeClean,
         {pad, btn_y, pad + half_w, btn_y + btn_h},
-        L"Safe Clean",
+        safe_cleaning ? L"Cleaning..." : L"Safe Clean",
         ItemKind::Button,
         true,
         false,
@@ -1197,7 +1225,7 @@ void MainWindow::rebuild_layout() {
     items_.push_back({
         ControlId::BtnDeepClean,
         {pad + half_w + gap, btn_y, pad + full_w, btn_y + btn_h},
-        L"Deep Clean",
+        deep_cleaning ? L"Cleaning..." : L"Deep Clean",
         ItemKind::Button,
         false,
         false,
@@ -1316,7 +1344,7 @@ bool MainWindow::evaluate_auto_clean() {
         has_auto_cleaned_once_ = true;
         const CleanOptions opts =
             config_.auto_clean_safe_only ? make_safe_options() : config_.deep_clean;
-        execute_clean(opts, hit_standby_bug ? L"Auto Standby Clean" : L"Auto Clean");
+        start_clean_async(opts, hit_standby_bug ? L"Auto Standby Clean" : L"Auto Clean", ControlId::None);
         return true;
     }
     return false;
@@ -1326,45 +1354,37 @@ CleanOptions MainWindow::make_safe_options() const noexcept {
     return MemoryEngine::safe_preset(config_.deep_clean.low_priority_standby_only);
 }
 
-void MainWindow::execute_clean(const CleanOptions& opts, const wchar_t* tag) {
-    const CleanReport rep = engine_.run_clean(opts);
-    snap_ = engine_.query_snapshot();
-    tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
-    status_is_alert_ = (rep.steps_failed > 0);
-
-    const uint64_t gained = (rep.avail_delta_bytes > 0)
-        ? static_cast<uint64_t>(rep.avail_delta_bytes)
-        : 0ULL;
-    session_reclaimed_bytes_ += gained;
-    ++session_clean_count_;
-    config_.lifetime_reclaimed_bytes += gained;
-    ++config_.lifetime_clean_count;
-    save_config(ini_path_, config_);
-
-    if (rep.steps_failed == 0) {
-        status_line_ = std::format(
-            L"{}: {} in {} ms",
-            tag,
-            MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
-            rep.elapsed_ms
-        );
-    } else {
-        status_line_ = std::format(
-            L"{}: {} ({} failed)",
-            tag,
-            MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
-            rep.steps_failed
-        );
+void MainWindow::start_clean_async(const CleanOptions& opts, std::wstring tag, ControlId trigger_btn) {
+    if (clean_busy_) {
+        return;
+    }
+    if (clean_thread_.joinable()) {
+        clean_thread_.join();
     }
 
+    clean_busy_ = true;
+    clean_trigger_btn_ = trigger_btn;
+    status_is_alert_ = false;
+    status_line_ = tag + L"...";
+    rebuild_layout();
     if (is_ui_active()) {
-        if (view_ == ViewMode::Dashboard) {
-            refresh_top_processes();
-            rebuild_layout();
-        }
-        sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
+
+    auto bridge = update_bridge_;
+    MemoryEngine* engine_ptr = &engine_;
+    clean_thread_ = std::thread([bridge, engine_ptr, opts, tag = std::move(tag)]() mutable {
+        auto* payload = new CleanDonePayload{};
+        payload->report = engine_ptr->run_clean(opts);
+        payload->snap = engine_ptr->query_snapshot();
+        payload->tag = std::move(tag);
+
+        std::lock_guard<std::mutex> lock(bridge->mu);
+        if (!bridge->hwnd ||
+            !PostMessageW(bridge->hwnd, kMsgCleanDone, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
 }
 
 void MainWindow::handle_trim_process(size_t index) {
@@ -1567,10 +1587,10 @@ void MainWindow::handle_click(ControlId id) {
             }
             break;
         case ControlId::BtnSafeClean:
-            execute_clean(make_safe_options(), L"Safe Clean");
+            start_clean_async(make_safe_options(), L"Safe Clean", ControlId::BtnSafeClean);
             break;
         case ControlId::BtnDeepClean:
-            execute_clean(config_.deep_clean, L"Deep Clean");
+            start_clean_async(config_.deep_clean, L"Deep Clean", ControlId::BtnDeepClean);
             break;
         case ControlId::BtnProcTrim0:
             handle_trim_process(0);
@@ -1751,19 +1771,25 @@ void MainWindow::paint(HDC hdc) {
             dc_rt_->Clear(rgba(13, 16, 22, 0.34f));
         } else {
             dc_rt_->Clear(rgba(14, 17, 23, 1.0f));
-            const D2D1_GRADIENT_STOP bg_stops[2] = {
-                {0.0f, rgba(19, 23, 31, 1.0f)},
-                {1.0f, rgba(12, 15, 21, 1.0f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> coll;
-            ComPtr<ID2D1LinearGradientBrush> bg_grad;
-            if (SUCCEEDED(dc_rt_->CreateGradientStopCollection(bg_stops, 2, &coll)) &&
-                SUCCEEDED(dc_rt_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(rf(w), rf(h))),
-                    coll.Get(),
-                    &bg_grad
-                ))) {
-                dc_rt_->FillRectangle(D2D1::RectF(0.0f, 0.0f, rf(w), rf(h)), bg_grad.Get());
+            if (!bg_grad_ || bg_grad_w_ != w || bg_grad_h_ != h) {
+                bg_grad_.Reset();
+                const D2D1_GRADIENT_STOP bg_stops[2] = {
+                    {0.0f, rgba(19, 23, 31, 1.0f)},
+                    {1.0f, rgba(12, 15, 21, 1.0f)}
+                };
+                ComPtr<ID2D1GradientStopCollection> coll;
+                if (SUCCEEDED(dc_rt_->CreateGradientStopCollection(bg_stops, 2, &coll)) &&
+                    SUCCEEDED(dc_rt_->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(rf(w), rf(h))),
+                        coll.Get(),
+                        &bg_grad_
+                    ))) {
+                    bg_grad_w_ = w;
+                    bg_grad_h_ = h;
+                }
+            }
+            if (bg_grad_) {
+                dc_rt_->FillRectangle(D2D1::RectF(0.0f, 0.0f, rf(w), rf(h)), bg_grad_.Get());
             }
             solid_brush_->SetColor(rgba(255, 255, 255, 0.11f));
             const float outer_r = dwm_rounded_ ? 0.0f : rf(sx(14));
@@ -1925,7 +1951,7 @@ void MainWindow::paint(HDC hdc) {
                     const float icon_sz = rf(sx(14));
                     const float mid_x = (r.left + r.right) * 0.5f;
                     const float mid_y = (r.top + r.bottom) * 0.5f;
-                    const float icon_x = mid_x - rf(sx(44));
+                    const float icon_x = mid_x - rf(sx(46));
                     draw_clean_icon(
                         dc_rt_.Get(),
                         solid_brush_.Get(),
@@ -2015,6 +2041,10 @@ void MainWindow::paint(HDC hdc) {
         }
 
         if (dc_rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+            bg_grad_.Reset();
+            bg_grad_w_ = 0;
+            bg_grad_h_ = 0;
+            bar_geom_.Reset();
             clip_layer_.Reset();
             solid_brush_.Reset();
             dc_rt_.Reset();
@@ -2089,14 +2119,8 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     const D2D1_COLOR_F col_modified = rgba(235, 178, 72, 1.0f);
     const D2D1_COLOR_F col_standby = rgba(104, 118, 148, 0.92f);
 
-    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
-    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
-    D2D1_COLOR_F state_accent = col_active;
-    if (snap_.memory_load_percent >= crit_thresh) {
-        state_accent = rgba(232, 78, 84, 1.0f);
-    } else if (snap_.memory_load_percent >= warn_thresh) {
-        state_accent = col_modified;
-    }
+    const D2D1_COLOR_F state_accent = (anim_state_col_.a > 0.0f) ? anim_state_col_ : col_active;
+    const D2D1_COLOR_F bar_active_col = lerp_color(state_accent, rgba(164, 244, 248, 1.0f), clean_flash_ * 0.55f);
 
     // Split Hero: Large percentage left + Memory details right.
     const uint32_t display_pct = static_cast<uint32_t>(std::lround(std::clamp(anim_load_percent_, 0.0f, 100.0f)));
@@ -2152,16 +2176,31 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     // Full-width segmented memory bar.
     const D2D1_RECT_F bar_rc = D2D1::RectF(rf(pad), rf(sx(182)), rf(w - pad), rf(sx(192)));
     const float bar_r = (bar_rc.bottom - bar_rc.top) * 0.5f;
-    fill_box(rt, bar_rc, bar_r, col_track, rgba(255, 255, 255, 0.06f), 1.0f);
+    const D2D1_COLOR_F bar_border = lerp_color(
+        rgba(255, 255, 255, 0.06f),
+        D2D1::ColorF(state_accent.r, state_accent.g, state_accent.b, 0.55f),
+        clean_flash_
+    );
+    fill_box(rt, bar_rc, bar_r, col_track, bar_border, 1.0f);
 
     if (snap_.total_phys_bytes > 0) {
-        ComPtr<ID2D1RoundedRectangleGeometry> bar_geom;
         if (!clip_layer_) {
             rt->CreateLayer(nullptr, &clip_layer_);
         }
-        if (clip_layer_ &&
-            SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bar_rc, bar_r, bar_r), &bar_geom))) {
-            rt->PushLayer(D2D1::LayerParameters(bar_rc, bar_geom.Get()), clip_layer_.Get());
+        const bool geom_changed =
+            !bar_geom_ ||
+            bar_geom_rc_.left != bar_rc.left ||
+            bar_geom_rc_.top != bar_rc.top ||
+            bar_geom_rc_.right != bar_rc.right ||
+            bar_geom_rc_.bottom != bar_rc.bottom;
+        if (geom_changed) {
+            bar_geom_.Reset();
+            if (SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bar_rc, bar_r, bar_r), &bar_geom_))) {
+                bar_geom_rc_ = bar_rc;
+            }
+        }
+        if (clip_layer_ && bar_geom_) {
+            rt->PushLayer(D2D1::LayerParameters(bar_rc, bar_geom_.Get()), clip_layer_.Get());
             float bx = bar_rc.left;
             const float bar_w = bar_rc.right - bar_rc.left;
             const auto draw_seg = [&](float ratio, D2D1_COLOR_F col) {
@@ -2175,7 +2214,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
                 rt->FillRectangle(D2D1::RectF(bx, bar_rc.top, bx + sw, bar_rc.bottom), solid_brush_.Get());
                 bx += sw;
             };
-            draw_seg(anim_active_ratio_, state_accent);
+            draw_seg(anim_active_ratio_, bar_active_col);
             draw_seg(anim_modified_ratio_, col_modified);
             draw_seg(anim_standby_ratio_, col_standby);
             rt->PopLayer();
@@ -2227,9 +2266,25 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
         const int py0 = sx(348);
         const int pstep = sx(48);
 
+        const ControlId trim_ids[kMaxTopProcesses] = {
+            ControlId::BtnProcTrim0,
+            ControlId::BtnProcTrim1,
+            ControlId::BtnProcTrim2
+        };
         for (size_t i = 0; i < top_processes_.size() && i < kMaxTopProcesses; ++i) {
             const float y0 = rf(py0 + static_cast<int>(i) * pstep);
             const float y1 = y0 + rf(sx(28));
+            const float row_ht = get_anim_value(hover_anim_, trim_ids[i], 0.0f);
+            if (row_ht > 0.01f) {
+                fill_box(
+                    rt,
+                    D2D1::RectF(rf(pad - sx(8)), y0 - rf(sx(5)), rf(w - pad + sx(8)), y1 + rf(sx(5))),
+                    rf(sx(8)),
+                    rgba(255, 255, 255, 0.035f * row_ht),
+                    rgba(0, 0, 0, 0.0f),
+                    0.0f
+                );
+            }
             draw_text(
                 rt,
                 top_processes_[i].name,
@@ -2313,7 +2368,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_divider(rt, rf(pad), rf(w - pad), rf(sx(302)), col_div);
+    draw_divider(rt, rf(pad), rf(w - pad), rf(sx(304)), col_div);
 
     // Section 3: System & Shortcut.
     draw_text(
@@ -2485,7 +2540,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_HOTKEY:
             if (wparam == kHotkeyId) {
-                execute_clean(make_safe_options(), L"Shortcut Clean");
+                start_clean_async(make_safe_options(), L"Shortcut Clean", ControlId::None);
             }
             return 0;
 
@@ -2501,6 +2556,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 } else {
                     hide_to_tray();
                 }
+                return 0;
+            } else if (msg == WM_KEYDOWN && wparam == VK_F5) {
+                refresh_telemetry();
+                return 0;
+            } else if (msg == WM_KEYDOWN && wparam == VK_OEM_COMMA && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                switch_view(view_ == ViewMode::Settings ? ViewMode::Dashboard : ViewMode::Settings);
                 return 0;
             }
             break;
@@ -2611,6 +2672,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_NCPAINT:
             return 0;
 
+        case WM_NCLBUTTONDBLCLK:
+            return 0;
+
         case WM_SIZE:
             if (wparam != SIZE_MINIMIZED) {
                 rebuild_layout();
@@ -2667,8 +2731,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (info->update_available) {
                     pending_update_ = *info;
                     status_line_ = std::format(L"Update {} available.", info->latest_tag);
-                } else if (!update_silent_check_) {
-                    status_line_ = std::format(L"Up to date (v{}).", kAppVersionW);
+                } else {
+                    pending_update_ = UpdateInfo{};
+                    if (!update_silent_check_) {
+                        status_line_ = std::format(L"Up to date (v{}).", kAppVersionW);
+                    }
                 }
             } else if (!update_silent_check_) {
                 status_is_alert_ = true;
@@ -2698,9 +2765,56 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
 
+        case kMsgCleanDone: {
+            std::unique_ptr<CleanDonePayload> done(reinterpret_cast<CleanDonePayload*>(lparam));
+            clean_busy_ = false;
+            clean_trigger_btn_ = ControlId::None;
+            if (done) {
+                const CleanReport& rep = done->report;
+                snap_ = done->snap;
+                tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+                status_is_alert_ = (rep.steps_failed > 0);
+
+                const uint64_t gained = (rep.avail_delta_bytes > 0)
+                    ? static_cast<uint64_t>(rep.avail_delta_bytes)
+                    : 0ULL;
+                session_reclaimed_bytes_ += gained;
+                ++session_clean_count_;
+                config_.lifetime_reclaimed_bytes += gained;
+                ++config_.lifetime_clean_count;
+                save_config(ini_path_, config_);
+
+                if (rep.steps_failed == 0) {
+                    status_line_ = std::format(
+                        L"{}: {} in {} ms",
+                        done->tag,
+                        MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
+                        rep.elapsed_ms
+                    );
+                } else {
+                    status_line_ = std::format(
+                        L"{}: {} ({} failed)",
+                        done->tag,
+                        MemoryEngine::format_signed_mb(rep.avail_delta_bytes),
+                        rep.steps_failed
+                    );
+                }
+                clean_flash_ = 1.0f;
+            }
+            if (is_ui_active()) {
+                if (view_ == ViewMode::Dashboard) {
+                    refresh_top_processes();
+                }
+                rebuild_layout();
+                sync_animation_targets(false);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
         case kMsgTrayIcon:
             if (lparam == WM_MBUTTONUP) {
-                execute_clean(make_safe_options(), L"Tray Quick Clean");
+                start_clean_async(make_safe_options(), L"Tray Quick Clean", ControlId::None);
             } else if (lparam == WM_LBUTTONUP) {
                 if (is_ui_active()) {
                     hide_to_tray();
@@ -2731,10 +2845,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     }
                     break;
                 case kCmdSafeClean:
-                    execute_clean(make_safe_options(), L"Tray Safe Clean");
+                    start_clean_async(make_safe_options(), L"Tray Safe Clean", ControlId::None);
                     break;
                 case kCmdDeepClean:
-                    execute_clean(config_.deep_clean, L"Tray Deep Clean");
+                    start_clean_async(config_.deep_clean, L"Tray Deep Clean", ControlId::None);
                     break;
                 case kCmdToggleAuto:
                     handle_click(ControlId::ChkAutoClean);
@@ -2777,6 +2891,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             UnregisterHotKey(hwnd_, kHotkeyId);
             tray_.destroy();
             text_formats_.clear();
+            bg_grad_.Reset();
+            bg_grad_w_ = 0;
+            bg_grad_h_ = 0;
+            bar_geom_.Reset();
             clip_layer_.Reset();
             solid_brush_.Reset();
             dc_rt_.Reset();

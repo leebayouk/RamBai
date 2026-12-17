@@ -13,6 +13,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -181,7 +182,7 @@ private:
     void draw_divider(ID2D1RenderTarget* rt, float x0, float x1, float y, D2D1_COLOR_F color);
     [[nodiscard]] std::wstring make_tray_tooltip() const;
     [[nodiscard]] CleanOptions make_safe_options() const noexcept;
-    void execute_clean(const CleanOptions& opts, const wchar_t* tag);
+    void start_clean_async(const CleanOptions& opts, std::wstring tag, ControlId trigger_btn);
     void handle_trim_process(size_t index);
     bool handle_hotkey_capture(WPARAM vk);
     void start_update_check(bool silent);
@@ -215,7 +216,12 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dc_rt_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solid_brush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> bg_grad_;
+    int bg_grad_w_ = 0;
+    int bg_grad_h_ = 0;
     Microsoft::WRL::ComPtr<ID2D1Layer> clip_layer_;
+    Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> bar_geom_;
+    D2D1_RECT_F bar_geom_rc_{};
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     std::unordered_map<TextFormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>, TextFormatKeyHash> text_formats_;
     std::wstring ui_font_family_ = L"Segoe UI";
@@ -240,6 +246,8 @@ private:
     float anim_active_ratio_ = 0.0f;
     float anim_modified_ratio_ = 0.0f;
     float anim_standby_ratio_ = 0.0f;
+    float clean_flash_ = 0.0f;
+    D2D1_COLOR_F anim_state_col_{};
     std::unordered_map<int, float> hover_anim_;
     std::unordered_map<int, float> press_anim_;
     std::unordered_map<int, float> toggle_anim_;
@@ -255,6 +263,9 @@ private:
     bool update_busy_ = false;
     bool update_installing_ = false;
     bool update_silent_check_ = false;
+    bool clean_busy_ = false;
+    ControlId clean_trigger_btn_ = ControlId::None;
+    std::thread clean_thread_;
 
     std::vector<UiItem> items_;
     ControlId hovered_id_ = ControlId::None;
