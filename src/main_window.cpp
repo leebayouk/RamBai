@@ -13,7 +13,6 @@
 #include <cstring>
 #include <format>
 #include <numbers>
-#include <thread>
 
 namespace rambai {
 
@@ -27,6 +26,7 @@ constexpr UINT_PTR kTimerAnimId = 2;
 constexpr UINT kAnimIntervalMs = 10;
 constexpr int kHotkeyId = 1;
 constexpr size_t kMaxTopProcesses = 3;
+constexpr size_t kMaxTextWidthCache = 64;
 
 constexpr UINT kMsgUpdateCheckDone = WM_APP + 10;
 constexpr UINT kMsgUpdateInstallDone = WM_APP + 11;
@@ -118,14 +118,14 @@ void draw_rambai_logo(
     float highlight_t,
     D2D1_COLOR_F accent
 ) {
+    if (!solid_brush) {
+        return;
+    }
+
     const float pad = s * 0.04f;
     const float w = s - pad * 2.0f;
     const D2D1_RECT_F outer = D2D1::RectF(x + pad, y + pad, x + pad + w, y + pad + w);
     const float cr = s * 0.28f;
-
-    if (!solid_brush) {
-        return;
-    }
 
     solid_brush->SetColor(rgba(18, 24, 35, 1.0f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(outer, cr, cr), solid_brush);
@@ -227,7 +227,6 @@ void draw_clean_icon(
     const float h = s * 0.5f;
 
     if (!deep) {
-        // Minimal diagonal broom / sweep icon.
         rt->DrawLine(
             D2D1::Point2F(cx + h * 0.75f, cy - h * 0.75f),
             D2D1::Point2F(cx - h * 0.10f, cy + h * 0.10f),
@@ -264,7 +263,6 @@ void draw_clean_icon(
             stroke
         );
     } else {
-        // Minimal upright brush / deep clean icon.
         rt->DrawLine(
             D2D1::Point2F(cx, cy - h * 0.78f),
             D2D1::Point2F(cx, cy - h * 0.12f),
@@ -296,6 +294,14 @@ void draw_clean_icon(
     }
 }
 
+template <typename T>
+void drain_posted_payloads(HWND hwnd, UINT msg_id) noexcept {
+    MSG pending{};
+    while (PeekMessageW(&pending, hwnd, msg_id, msg_id, PM_REMOVE)) {
+        delete reinterpret_cast<T*>(pending.lParam);
+    }
+}
+
 }  // namespace
 
 MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini_path)
@@ -306,10 +312,8 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
       accent_hover_color_(rgba(102, 214, 228, 1.0f)) {
     QueryPerformanceFrequency(&qpc_freq_);
     QueryPerformanceCounter(&last_anim_qpc_);
-    status_line_ = std::format(
-        L"Ready  •  {}",
-        format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk)
-    );
+    items_.reserve(32);
+    status_line_ = make_ready_status();
 }
 
 MainWindow::~MainWindow() {
@@ -372,6 +376,16 @@ void MainWindow::release_backbuffer() noexcept {
     back_h_ = 0;
 }
 
+void MainWindow::reset_device_resources() noexcept {
+    bg_grad_.Reset();
+    bg_grad_w_ = 0;
+    bg_grad_h_ = 0;
+    bar_geom_.Reset();
+    clip_layer_.Reset();
+    solid_brush_.Reset();
+    dc_rt_.Reset();
+}
+
 IDWriteTextFormat* MainWindow::get_text_format(
     float font_px,
     DWRITE_FONT_WEIGHT weight,
@@ -432,6 +446,15 @@ float MainWindow::measure_text_width(
     if (!dwrite_factory_ || text.empty()) {
         return 0.0f;
     }
+    const TextWidthKey key{
+        static_cast<int>(std::lround(font_px * 10.0f)),
+        static_cast<int>(weight),
+        text
+    };
+    if (const auto it = text_width_cache_.find(key); it != text_width_cache_.end()) {
+        return it->second;
+    }
+
     IDWriteTextFormat* fmt = get_text_format(
         font_px,
         weight,
@@ -457,6 +480,10 @@ float MainWindow::measure_text_width(
     if (FAILED(layout->GetMetrics(&metrics))) {
         return 0.0f;
     }
+    if (text_width_cache_.size() >= kMaxTextWidthCache) {
+        text_width_cache_.clear();
+    }
+    text_width_cache_.emplace(key, metrics.widthIncludingTrailingWhitespace);
     return metrics.widthIncludingTrailingWhitespace;
 }
 
@@ -611,7 +638,7 @@ void MainWindow::ensure_render_target() {
         return;
     }
     if (dc_rt_ && !solid_brush_) {
-        dc_rt_.Reset();
+        reset_device_resources();
     }
 
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
@@ -640,7 +667,7 @@ void MainWindow::ensure_render_target() {
         dc_rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc_rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         if (FAILED(dc_rt_->CreateSolidColorBrush(rgba(255, 255, 255, 1.0f), &solid_brush_))) {
-            dc_rt_.Reset();
+            reset_device_resources();
             return;
         }
 
@@ -825,15 +852,28 @@ void MainWindow::apply_dark_mica_chrome() {
     }
 }
 
-float MainWindow::get_anim_value(
-    const std::unordered_map<int, float>& map,
-    ControlId id,
-    float fallback
-) const noexcept {
-    if (const auto it = map.find(static_cast<int>(id)); it != map.end()) {
-        return it->second;
+D2D1_COLOR_F MainWindow::target_state_color() const noexcept {
+    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
+    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
+    if (snap_.memory_load_percent >= crit_thresh) {
+        return rgba(232, 78, 84, 1.0f);
     }
-    return fallback;
+    if (snap_.memory_load_percent >= warn_thresh) {
+        return rgba(235, 178, 72, 1.0f);
+    }
+    return accent_color_;
+}
+
+void MainWindow::compute_memory_ratios(float& active_out, float& mod_out, float& standby_out) const noexcept {
+    active_out = 0.0f;
+    mod_out = 0.0f;
+    standby_out = 0.0f;
+    if (snap_.total_phys_bytes > 0) {
+        const double inv = 1.0 / static_cast<double>(snap_.total_phys_bytes);
+        active_out = static_cast<float>(std::clamp(static_cast<double>(snap_.active_bytes) * inv, 0.0, 1.0));
+        mod_out = static_cast<float>(std::clamp(static_cast<double>(snap_.modified_bytes) * inv, 0.0, 1.0));
+        standby_out = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
+    }
 }
 
 void MainWindow::sync_animation_targets(bool snap_immediately) {
@@ -841,52 +881,31 @@ void MainWindow::sync_animation_targets(bool snap_immediately) {
     float target_active = 0.0f;
     float target_mod = 0.0f;
     float target_standby = 0.0f;
-    if (snap_.total_phys_bytes > 0) {
-        const double inv = 1.0 / static_cast<double>(snap_.total_phys_bytes);
-        target_active = static_cast<float>(std::clamp(static_cast<double>(snap_.active_bytes) * inv, 0.0, 1.0));
-        target_mod = static_cast<float>(std::clamp(static_cast<double>(snap_.modified_bytes) * inv, 0.0, 1.0));
-        target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
-    }
-
-    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
-    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
-    D2D1_COLOR_F target_state_col = accent_color_;
-    if (snap_.memory_load_percent >= crit_thresh) {
-        target_state_col = rgba(232, 78, 84, 1.0f);
-    } else if (snap_.memory_load_percent >= warn_thresh) {
-        target_state_col = rgba(235, 178, 72, 1.0f);
-    }
+    compute_memory_ratios(target_active, target_mod, target_standby);
+    const D2D1_COLOR_F target_col = target_state_color();
 
     if (snap_immediately || !anim_initialized_) {
         anim_load_percent_ = target_load;
         anim_active_ratio_ = target_active;
         anim_modified_ratio_ = target_mod;
         anim_standby_ratio_ = target_standby;
-        anim_state_col_ = target_state_col;
+        anim_state_col_ = target_col;
         clean_flash_ = 0.0f;
         clean_pulse_phase_ = 0.0f;
-        for (float& f : trim_flash_) {
-            f = 0.0f;
-        }
+        trim_flash_pid_ = 0;
+        trim_flash_alpha_ = 0.0f;
+        hover_anim_.fill(0.0f);
+        press_anim_.fill(0.0f);
         for (const auto& item : items_) {
-            const int key = static_cast<int>(item.id);
+            const size_t idx = ctrl_idx(item.id);
             if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
-                toggle_anim_[key] = item.checked ? 1.0f : 0.0f;
+                toggle_anim_[idx] = item.checked ? 1.0f : 0.0f;
             }
-            hover_anim_[key] = (item.id == hovered_id_) ? 1.0f : 0.0f;
-            press_anim_[key] = (item.id == pressed_id_) ? 1.0f : 0.0f;
+            hover_anim_[idx] = (item.id == hovered_id_) ? 1.0f : 0.0f;
+            press_anim_[idx] = (item.id == pressed_id_) ? 1.0f : 0.0f;
         }
         anim_initialized_ = true;
         return;
-    }
-
-    for (const auto& item : items_) {
-        const int key = static_cast<int>(item.id);
-        if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
-            toggle_anim_.try_emplace(key, item.checked ? 1.0f : 0.0f);
-        }
-        hover_anim_.try_emplace(key, 0.0f);
-        press_anim_.try_emplace(key, 0.0f);
     }
 
     ensure_anim_timer();
@@ -896,16 +915,34 @@ bool MainWindow::is_ui_active() const noexcept {
     return hwnd_ != nullptr && IsWindowVisible(hwnd_) != FALSE && IsIconic(hwnd_) == FALSE;
 }
 
-void MainWindow::hide_to_tray() {
+bool MainWindow::is_control_enabled(ControlId id) const noexcept {
+    if (clean_busy_ && (id == ControlId::BtnSafeClean || id == ControlId::BtnDeepClean)) {
+        return false;
+    }
+    if (update_busy_ && id == ControlId::BtnUpdate) {
+        return false;
+    }
+    return id != ControlId::None;
+}
+
+void MainWindow::clear_pointer_state() noexcept {
     if (hwnd_ && GetCapture() == hwnd_) {
         ReleaseCapture();
     }
     hovered_id_ = ControlId::None;
     pressed_id_ = ControlId::None;
     mouse_tracked_ = false;
-    capturing_hotkey_ = false;
-    hover_anim_.clear();
-    press_anim_.clear();
+    hover_anim_.fill(0.0f);
+    press_anim_.fill(0.0f);
+}
+
+void MainWindow::hide_to_tray() {
+    clear_pointer_state();
+    if (capturing_hotkey_) {
+        capturing_hotkey_ = false;
+        status_is_alert_ = false;
+        status_line_ = make_ready_status();
+    }
     stop_anim_timer();
     if (hwnd_) {
         ShowWindow(hwnd_, SW_HIDE);
@@ -918,11 +955,20 @@ void MainWindow::show_from_tray() {
         return;
     }
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+    clamp_window_to_monitor();
     SetForegroundWindow(hwnd_);
-    refresh_top_processes();
+
+    snap_ = engine_.query_snapshot();
+    update_tray_if_changed();
+    if (view_ == ViewMode::Dashboard) {
+        refresh_top_processes();
+    }
     rebuild_layout();
     sync_animation_targets(true);
-    refresh_telemetry();
+    if (clean_busy_) {
+        ensure_anim_timer();
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::ensure_anim_timer() {
@@ -963,29 +1009,17 @@ void MainWindow::step_animations() {
     float target_active = 0.0f;
     float target_mod = 0.0f;
     float target_standby = 0.0f;
-    if (snap_.total_phys_bytes > 0) {
-        const double inv = 1.0 / static_cast<double>(snap_.total_phys_bytes);
-        target_active = static_cast<float>(std::clamp(static_cast<double>(snap_.active_bytes) * inv, 0.0, 1.0));
-        target_mod = static_cast<float>(std::clamp(static_cast<double>(snap_.modified_bytes) * inv, 0.0, 1.0));
-        target_standby = static_cast<float>(std::clamp(static_cast<double>(snap_.standby_bytes) * inv, 0.0, 1.0));
-    }
-
-    const uint32_t crit_thresh = std::clamp<uint32_t>(config_.auto_ram_percent_threshold, 50, 99);
-    const uint32_t warn_thresh = (crit_thresh > 15) ? (crit_thresh - 15) : 35;
-    D2D1_COLOR_F target_state_col = accent_color_;
-    if (snap_.memory_load_percent >= crit_thresh) {
-        target_state_col = rgba(232, 78, 84, 1.0f);
-    } else if (snap_.memory_load_percent >= warn_thresh) {
-        target_state_col = rgba(235, 178, 72, 1.0f);
-    }
+    compute_memory_ratios(target_active, target_mod, target_standby);
+    const D2D1_COLOR_F target_col = target_state_color();
 
     any_active |= damp_towards(anim_load_percent_, target_load, 8.5f, dt, 0.05f);
     any_active |= damp_towards(anim_active_ratio_, target_active, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(anim_modified_ratio_, target_mod, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(anim_standby_ratio_, target_standby, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(clean_flash_, 0.0f, 5.5f, dt, 0.005f);
-    for (float& f : trim_flash_) {
-        any_active |= damp_towards(f, 0.0f, 6.5f, dt, 0.005f);
+    any_active |= damp_towards(trim_flash_alpha_, 0.0f, 6.5f, dt, 0.005f);
+    if (trim_flash_alpha_ == 0.0f) {
+        trim_flash_pid_ = 0;
     }
     if (clean_busy_) {
         clean_pulse_phase_ += dt * 4.5f;
@@ -996,28 +1030,23 @@ void MainWindow::step_animations() {
     } else if (clean_pulse_phase_ != 0.0f) {
         clean_pulse_phase_ = 0.0f;
     }
-    any_active |= damp_towards(anim_state_col_.r, target_state_col.r, 8.0f, dt, 0.003f);
-    any_active |= damp_towards(anim_state_col_.g, target_state_col.g, 8.0f, dt, 0.003f);
-    any_active |= damp_towards(anim_state_col_.b, target_state_col.b, 8.0f, dt, 0.003f);
+    any_active |= damp_towards(anim_state_col_.r, target_col.r, 8.0f, dt, 0.003f);
+    any_active |= damp_towards(anim_state_col_.g, target_col.g, 8.0f, dt, 0.003f);
+    any_active |= damp_towards(anim_state_col_.b, target_col.b, 8.0f, dt, 0.003f);
     anim_state_col_.a = 1.0f;
 
     for (const auto& item : items_) {
-        const int key = static_cast<int>(item.id);
-        const float hover_target = (item.id == hovered_id_) ? 1.0f : 0.0f;
-        const float press_target = (item.id == pressed_id_) ? 1.0f : 0.0f;
+        const size_t idx = ctrl_idx(item.id);
+        const bool enabled = is_control_enabled(item.id);
+        const float hover_target = (enabled && item.id == hovered_id_) ? 1.0f : 0.0f;
+        const float press_target = (enabled && item.id == pressed_id_) ? 1.0f : 0.0f;
 
-        float& h_val = hover_anim_[key];
-        any_active |= damp_towards(h_val, hover_target, 22.0f, dt, 0.005f);
-
-        float& p_val = press_anim_[key];
-        any_active |= damp_towards(p_val, press_target, 30.0f, dt, 0.005f);
+        any_active |= damp_towards(hover_anim_[idx], hover_target, 22.0f, dt, 0.005f);
+        any_active |= damp_towards(press_anim_[idx], press_target, 30.0f, dt, 0.005f);
 
         if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
-            auto [it, inserted] = toggle_anim_.try_emplace(key, item.checked ? 1.0f : 0.0f);
-            if (!inserted) {
-                const float t_target = item.checked ? 1.0f : 0.0f;
-                any_active |= damp_towards(it->second, t_target, 20.0f, dt, 0.005f);
-            }
+            const float t_target = item.checked ? 1.0f : 0.0f;
+            any_active |= damp_towards(toggle_anim_[idx], t_target, 20.0f, dt, 0.005f);
         }
     }
 
@@ -1028,15 +1057,13 @@ void MainWindow::step_animations() {
 }
 
 void MainWindow::switch_view(ViewMode next_view) {
-    if (hwnd_ && GetCapture() == hwnd_) {
-        ReleaseCapture();
+    clear_pointer_state();
+    if (capturing_hotkey_) {
+        capturing_hotkey_ = false;
+        status_is_alert_ = false;
+        status_line_ = make_ready_status();
     }
     view_ = next_view;
-    capturing_hotkey_ = false;
-    hovered_id_ = ControlId::None;
-    pressed_id_ = ControlId::None;
-    hover_anim_.clear();
-    press_anim_.clear();
     if (view_ == ViewMode::Dashboard) {
         refresh_top_processes();
     } else if (view_ == ViewMode::Settings) {
@@ -1044,9 +1071,8 @@ void MainWindow::switch_view(ViewMode next_view) {
     }
     rebuild_layout();
     for (const auto& item : items_) {
-        const int key = static_cast<int>(item.id);
         if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
-            toggle_anim_[key] = item.checked ? 1.0f : 0.0f;
+            toggle_anim_[ctrl_idx(item.id)] = item.checked ? 1.0f : 0.0f;
         }
     }
     if (is_ui_active()) {
@@ -1066,18 +1092,6 @@ void MainWindow::rebuild_layout() {
     const int gap = sx(12);
     const int half_w = (full_w - gap) / 2;
 
-    // Header brand hit area (icon + RamBai + badge -> About view).
-    items_.push_back({
-        ControlId::BtnLogoAbout,
-        {pad - sx(4), sx(12), pad + sx(232), sx(44)},
-        L"",
-        ItemKind::BrandLogo,
-        false,
-        false,
-        view_ == ViewMode::About,
-        ButtonIcon::None
-    });
-
     // Header top-right controls: Settings gear, Minimize, Close.
     const int ctrl_y = sx(14);
     const int ctrl_h = sx(28);
@@ -1085,6 +1099,31 @@ void MainWindow::rebuild_layout() {
     const int close_l = w - pad - ctrl_w;
     const int min_l = close_l - sx(6) - ctrl_w;
     const int set_l = min_l - sx(8) - ctrl_w;
+
+    const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
+    const std::wstring meta_badge = std::format(
+        L"{} • v{}",
+        elevated ? L"Admin" : L"Limited",
+        kAppVersionW
+    );
+    const int badge_l = pad + sx(104);
+    const int badge_w = std::clamp(
+        static_cast<int>(std::ceil(measure_text_width(meta_badge, pt_px(8.0f), DWRITE_FONT_WEIGHT_SEMI_BOLD))) + sx(18),
+        sx(96),
+        std::max(sx(96), set_l - sx(12) - badge_l)
+    );
+    header_brand_right_ = badge_l + badge_w + sx(6);
+
+    items_.push_back({
+        ControlId::BtnLogoAbout,
+        {pad - sx(4), sx(12), header_brand_right_, sx(44)},
+        L"",
+        ItemKind::BrandLogo,
+        false,
+        false,
+        view_ == ViewMode::About,
+        ButtonIcon::None
+    });
 
     items_.push_back({
         ControlId::BtnSettingsToggle,
@@ -1147,7 +1186,6 @@ void MainWindow::rebuild_layout() {
         const int col_gap = sx(14);
         const int col_w = (full_w - col_gap) / 2;
 
-        // Section 1: Auto-Clean toggles + 2x2 threshold steppers.
         const int tog_h = sx(22);
         auto add_tog = [&](ControlId id, int col, int y, const wchar_t* label, bool checked) {
             const int x = pad + col * (col_w + col_gap);
@@ -1191,7 +1229,6 @@ void MainWindow::rebuild_layout() {
         add_stepper(0, sx(174), ControlId::BtnStepFreeMinus, ControlId::BtnStepFreePlus);
         add_stepper(1, sx(174), ControlId::BtnStepCooldownMinus, ControlId::BtnStepCooldownPlus);
 
-        // Section 2: Deep Clean Targets (2x3 checkboxes).
         const int chk_y0 = sx(227);
         const int chk_h = sx(22);
         const int chk_step = sx(23);
@@ -1208,7 +1245,6 @@ void MainWindow::rebuild_layout() {
         add_chk(ControlId::ChkCombine, 0, 2, L"Combine Physical Pages", config_.deep_clean.combine_pages);
         add_chk(ControlId::ChkRegistry, 1, 2, L"Registry Cache", config_.deep_clean.registry_cache);
 
-        // Section 3: System & Shortcut.
         add_tog(ControlId::ChkRunAtStartup, 0, sx(332), L"Run at Startup", startup_enabled_);
         add_tog(ControlId::ChkStartMinimized, 1, sx(332), L"Start Minimized", config_.start_minimized);
         add_tog(ControlId::ChkMinimizeOnClose, 0, sx(357), L"Hide to Tray on Close", config_.minimize_on_close);
@@ -1231,7 +1267,6 @@ void MainWindow::rebuild_layout() {
             ButtonIcon::None
         });
 
-        // Bottom settings action buttons.
         const int act_y = sx(458);
         const int act_h = sx(36);
         const int act_gap = sx(10);
@@ -1311,7 +1346,6 @@ void MainWindow::rebuild_layout() {
         ButtonIcon::DeepClean
     });
 
-    // Top processes Trim buttons.
     const ControlId trim_ids[kMaxTopProcesses] = {
         ControlId::BtnProcTrim0,
         ControlId::BtnProcTrim1,
@@ -1321,8 +1355,10 @@ void MainWindow::rebuild_layout() {
     const int proc_step = sx(48);
     const int trim_w = sx(62);
     const int trim_h = sx(28);
+    const size_t proc_count = std::min(top_processes_.size(), kMaxTopProcesses);
+    last_layout_proc_count_ = proc_count;
 
-    for (size_t i = 0; i < top_processes_.size() && i < kMaxTopProcesses; ++i) {
+    for (size_t i = 0; i < proc_count; ++i) {
         const int py = proc_y0 + static_cast<int>(i) * proc_step;
         items_.push_back({
             trim_ids[i],
@@ -1336,7 +1372,6 @@ void MainWindow::rebuild_layout() {
         });
     }
 
-    // Footer inline update pill when an update is available.
     if (pending_update_.update_available || (update_busy_ && update_installing_)) {
         std::wstring ver = pending_update_.latest_tag;
         if (!ver.empty() && (ver.front() == L'v' || ver.front() == L'V')) {
@@ -1374,9 +1409,30 @@ std::wstring MainWindow::make_tray_tooltip() const {
     );
 }
 
+std::wstring MainWindow::make_ready_status() const {
+    return std::format(
+        L"Ready  •  {}",
+        format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk)
+    );
+}
+
+void MainWindow::update_tray_if_changed(bool force) {
+    const std::wstring tooltip = make_tray_tooltip();
+    if (!force &&
+        snap_.memory_load_percent == last_tray_pct_ &&
+        config_.auto_ram_percent_threshold == last_tray_thresh_ &&
+        tooltip == last_tray_tooltip_) {
+        return;
+    }
+    last_tray_pct_ = snap_.memory_load_percent;
+    last_tray_thresh_ = config_.auto_ram_percent_threshold;
+    last_tray_tooltip_ = tooltip;
+    tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, tooltip);
+}
+
 void MainWindow::refresh_telemetry() {
     snap_ = engine_.query_snapshot();
-    tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+    update_tray_if_changed();
 
     const bool auto_cleaned = evaluate_auto_clean();
 
@@ -1391,7 +1447,9 @@ void MainWindow::refresh_telemetry() {
                 pressed_id_ == ControlId::BtnProcTrim2;
             if (!hovering_trim) {
                 refresh_top_processes();
-                rebuild_layout();
+                if (std::min(top_processes_.size(), kMaxTopProcesses) != last_layout_proc_count_) {
+                    rebuild_layout();
+                }
             }
         }
         sync_animation_targets(false);
@@ -1400,7 +1458,7 @@ void MainWindow::refresh_telemetry() {
 }
 
 bool MainWindow::evaluate_auto_clean() {
-    if (!config_.auto_clean_enabled) {
+    if (!config_.auto_clean_enabled || clean_busy_) {
         return false;
     }
 
@@ -1484,23 +1542,20 @@ void MainWindow::handle_trim_process(size_t index) {
     int64_t reclaimed = 0;
     if (engine_.trim_process(target.pid, &reclaimed)) {
         const uint64_t gained = (reclaimed > 0) ? static_cast<uint64_t>(reclaimed) : 0ULL;
-        session_reclaimed_bytes_ += gained;
-        ++session_clean_count_;
         config_.lifetime_reclaimed_bytes += gained;
         ++config_.lifetime_clean_count;
         save_config(ini_path_, config_);
 
         snap_ = engine_.query_snapshot();
-        tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+        update_tray_if_changed();
         status_is_alert_ = false;
         status_line_ = std::format(
             L"Trimmed {} ({} reclaimed)",
             target.name,
             MemoryEngine::format_bytes(gained)
         );
-        if (index < kMaxTopProcesses) {
-            trim_flash_[index] = 1.0f;
-        }
+        trim_flash_pid_ = target.pid;
+        trim_flash_alpha_ = 1.0f;
         clean_flash_ = 0.55f;
     } else {
         status_is_alert_ = true;
@@ -1643,6 +1698,10 @@ MainWindow::ControlId MainWindow::hit_test(POINT pt) const noexcept {
 }
 
 void MainWindow::handle_click(ControlId id) {
+    if (!is_control_enabled(id)) {
+        return;
+    }
+
     bool config_dirty = false;
 
     switch (id) {
@@ -1656,19 +1715,16 @@ void MainWindow::handle_click(ControlId id) {
             switch_view(ViewMode::Dashboard);
             return;
         case ControlId::BtnOpenGitHub: {
-            const std::wstring url = L"https://github.com/" + config_.update_repo;
+            std::wstring_view repo_sv = config_.update_repo;
+            while (!repo_sv.empty() && repo_sv.front() == L'/') {
+                repo_sv.remove_prefix(1);
+            }
+            const std::wstring url = L"https://github.com/" + std::wstring(repo_sv);
             ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return;
         }
         case ControlId::BtnMinimize:
-            if (GetCapture() == hwnd_) {
-                ReleaseCapture();
-            }
-            hovered_id_ = ControlId::None;
-            pressed_id_ = ControlId::None;
-            mouse_tracked_ = false;
-            hover_anim_.clear();
-            press_anim_.clear();
+            clear_pointer_state();
             stop_anim_timer();
             ShowWindow(hwnd_, SW_MINIMIZE);
             break;
@@ -1728,12 +1784,12 @@ void MainWindow::handle_click(ControlId id) {
             break;
         case ControlId::BtnStepRamMinus:
             config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, -5, 50, 95);
-            tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+            update_tray_if_changed();
             config_dirty = true;
             break;
         case ControlId::BtnStepRamPlus:
             config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, 5, 50, 95);
-            tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+            update_tray_if_changed();
             config_dirty = true;
             break;
         case ControlId::BtnStepStandbyMinus:
@@ -1810,7 +1866,7 @@ void MainWindow::handle_click(ControlId id) {
             status_is_alert_ = false;
             status_line_ = capturing_hotkey_
                 ? L"Press new shortcut, or Esc to cancel."
-                : std::format(L"Ready  •  {}", format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk));
+                : make_ready_status();
             rebuild_layout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -1826,6 +1882,7 @@ void MainWindow::handle_click(ControlId id) {
             ShellExecuteW(hwnd_, L"open", ini_path_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case ControlId::None:
+        case ControlId::Count:
             break;
     }
 
@@ -1897,10 +1954,6 @@ void MainWindow::paint(HDC hdc) {
             }
         }
 
-        const auto pt_px = [&](float pt) -> float {
-            return pt * static_cast<float>(dpi_) / 72.0f;
-        };
-
         const int pad = sx(24);
         const D2D1_COLOR_F col_text = rgba(244, 247, 252, 1.0f);
         const D2D1_COLOR_F col_sub = rgba(176, 186, 202, 1.0f);
@@ -1910,13 +1963,14 @@ void MainWindow::paint(HDC hdc) {
 
         // Minimalist Header: RamBai icon + title + Admin/version pill.
         const float logo_ht = std::max(
-            get_anim_value(hover_anim_, ControlId::BtnLogoAbout, 0.0f),
+            hover_anim_[ctrl_idx(ControlId::BtnLogoAbout)],
             view_ == ViewMode::About ? 1.0f : 0.0f
         );
+        const int brand_r = (header_brand_right_ > 0) ? header_brand_right_ : (pad + sx(226));
         if (logo_ht > 0.01f) {
             fill_box(
                 dc_rt_.Get(),
-                D2D1::RectF(rf(pad - sx(6)), rf(sx(11)), rf(pad + sx(232)), rf(sx(45))),
+                D2D1::RectF(rf(pad - sx(6)), rf(sx(11)), rf(brand_r), rf(sx(45))),
                 rf(sx(9)),
                 rgba(255, 255, 255, 0.05f * logo_ht),
                 rgba(255, 255, 255, 0.08f * logo_ht)
@@ -1938,7 +1992,7 @@ void MainWindow::paint(HDC hdc) {
             kAppName,
             pt_px(12.2f),
             DWRITE_FONT_WEIGHT_BOLD,
-            D2D1::RectF(rf(pad + sx(34)), rf(sx(13)), rf(pad + sx(106)), rf(sx(43))),
+            D2D1::RectF(rf(pad + sx(34)), rf(sx(13)), rf(pad + sx(104)), rf(sx(43))),
             col_text,
             DWRITE_TEXT_ALIGNMENT_LEADING
         );
@@ -1950,9 +2004,9 @@ void MainWindow::paint(HDC hdc) {
             kAppVersionW
         );
         const D2D1_RECT_F badge_rc = D2D1::RectF(
-            rf(pad + sx(106)),
+            rf(pad + sx(104)),
             rf(sx(17)),
-            rf(pad + sx(226)),
+            rf(brand_r - sx(6)),
             rf(sx(39))
         );
         fill_box(
@@ -1993,8 +2047,9 @@ void MainWindow::paint(HDC hdc) {
             if (item.kind == ItemKind::BrandLogo) {
                 continue;
             }
-            const float ht = get_anim_value(hover_anim_, item.id, (item.id == hovered_id_) ? 1.0f : 0.0f);
-            const float pt = get_anim_value(press_anim_, item.id, (item.id == pressed_id_) ? 1.0f : 0.0f);
+            const size_t idx = ctrl_idx(item.id);
+            const float ht = hover_anim_[idx];
+            const float pt = press_anim_[idx];
             const D2D1_RECT_F r = to_d2d_rect(item.rect);
 
             if (item.kind == ItemKind::WindowControl) {
@@ -2028,11 +2083,12 @@ void MainWindow::paint(HDC hdc) {
                 }
             } else if (item.kind == ItemKind::Button || item.kind == ItemKind::CompactButton) {
                 const bool compact = (item.kind == ItemKind::CompactButton);
+                const bool enabled = is_control_enabled(item.id);
                 const bool is_clean_btn = (item.id == ControlId::BtnSafeClean || item.id == ControlId::BtnDeepClean);
                 const bool is_active_clean = clean_busy_ && is_clean_btn && (clean_trigger_btn_ == item.id);
-                const bool is_dimmed_clean = clean_busy_ && is_clean_btn && !is_active_clean;
-                const float eff_ht = (clean_busy_ && is_clean_btn) ? 0.0f : ht;
-                const float eff_pt = (clean_busy_ && is_clean_btn) ? 0.0f : pt;
+                const bool is_dimmed = !enabled && !is_active_clean;
+                const float eff_ht = enabled ? ht : 0.0f;
+                const float eff_pt = enabled ? pt : 0.0f;
 
                 const D2D1_COLOR_F base_fill = item.is_primary ? col_accent : col_btn;
                 const D2D1_COLOR_F target_fill = item.is_primary
@@ -2044,7 +2100,7 @@ void MainWindow::paint(HDC hdc) {
                     fill = lerp_color(fill, item.is_primary ? col_accent_hover : rgba(52, 62, 82, 0.96f), pulse * 0.65f);
                 }
                 fill = scale_rgb(fill, 1.0f - 0.10f * eff_pt);
-                if (is_dimmed_clean) {
+                if (is_dimmed) {
                     fill.a *= 0.55f;
                 }
                 D2D1_COLOR_F border = item.is_primary
@@ -2052,11 +2108,11 @@ void MainWindow::paint(HDC hdc) {
                     : lerp_color(col_border, rgba(255, 255, 255, 0.24f), eff_ht);
                 if (is_active_clean) {
                     border = D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.72f);
-                } else if (is_dimmed_clean) {
+                } else if (is_dimmed) {
                     border.a *= 0.55f;
                 }
                 D2D1_COLOR_F txt_col = item.is_primary ? contrast_text_for(fill) : col_text;
-                if (is_dimmed_clean) {
+                if (is_dimmed) {
                     txt_col.a *= 0.62f;
                 }
                 const float btn_r = rf(sx(compact ? 8 : 10));
@@ -2102,7 +2158,7 @@ void MainWindow::paint(HDC hdc) {
                     );
                 }
             } else if (item.kind == ItemKind::Checkbox) {
-                const float ct = get_anim_value(toggle_anim_, item.id, item.checked ? 1.0f : 0.0f);
+                const float ct = toggle_anim_[idx];
                 const float box = rf(sx(15));
                 const float by = r.top + ((r.bottom - r.top) - box) * 0.5f;
                 const D2D1_RECT_F br = D2D1::RectF(r.left, by, r.left + box, by + box);
@@ -2130,7 +2186,7 @@ void MainWindow::paint(HDC hdc) {
                     DWRITE_TEXT_ALIGNMENT_LEADING
                 );
             } else if (item.kind == ItemKind::Toggle) {
-                const float tt = get_anim_value(toggle_anim_, item.id, item.checked ? 1.0f : 0.0f);
+                const float tt = toggle_anim_[idx];
                 const float tw = rf(sx(30));
                 const float th = rf(sx(16));
                 const float ty = r.top + ((r.bottom - r.top) - th) * 0.5f;
@@ -2160,13 +2216,7 @@ void MainWindow::paint(HDC hdc) {
         }
 
         if (dc_rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
-            bg_grad_.Reset();
-            bg_grad_w_ = 0;
-            bg_grad_h_ = 0;
-            bar_geom_.Reset();
-            clip_layer_.Reset();
-            solid_brush_.Reset();
-            dc_rt_.Reset();
+            reset_device_resources();
         }
     }
 
@@ -2174,9 +2224,6 @@ void MainWindow::paint(HDC hdc) {
 }
 
 void MainWindow::paint_footer(ID2D1RenderTarget* rt, int w) {
-    const auto pt_px = [&](float pt) -> float {
-        return pt * static_cast<float>(dpi_) / 72.0f;
-    };
     const int pad = sx(24);
     const D2D1_COLOR_F col_muted = rgba(134, 144, 162, 1.0f);
     const D2D1_COLOR_F col_ok = rgba(70, 214, 142, 1.0f);
@@ -2187,7 +2234,12 @@ void MainWindow::paint_footer(ID2D1RenderTarget* rt, int w) {
     const float foot_y = rf(sx(524));
     const float foot_h = rf(sx(24));
     const float dot_r = rf(sx(3));
-    solid_brush_->SetColor(status_is_alert_ ? col_warn : col_ok);
+    D2D1_COLOR_F dot_col = status_is_alert_ ? col_warn : col_ok;
+    if (clean_busy_) {
+        const float pulse = 0.5f + 0.5f * std::sin(clean_pulse_phase_);
+        dot_col = lerp_color(accent_color_, rgba(200, 248, 255, 1.0f), pulse * 0.6f);
+    }
+    solid_brush_->SetColor(dot_col);
     rt->FillEllipse(
         D2D1::Ellipse(D2D1::Point2F(rf(pad) + dot_r, foot_y + foot_h * 0.5f), dot_r, dot_r),
         solid_brush_.Get()
@@ -2225,10 +2277,6 @@ void MainWindow::paint_footer(ID2D1RenderTarget* rt, int w) {
 }
 
 void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
-    const auto pt_px = [&](float pt) -> float {
-        return pt * static_cast<float>(dpi_) / 72.0f;
-    };
-
     const int pad = sx(24);
     const D2D1_COLOR_F col_text = rgba(244, 247, 252, 1.0f);
     const D2D1_COLOR_F col_sub = rgba(176, 186, 202, 1.0f);
@@ -2241,7 +2289,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     const D2D1_COLOR_F state_accent = (anim_state_col_.a > 0.0f) ? anim_state_col_ : col_active;
     const D2D1_COLOR_F bar_active_col = lerp_color(state_accent, rgba(164, 244, 248, 1.0f), clean_flash_ * 0.55f);
 
-    // Split Hero: Large percentage left + Memory details right (auto-scales at 100% to avoid clipping).
+    // Split Hero: Large percentage left + Memory details right (auto-scales at 100%).
     const uint32_t display_pct = static_cast<uint32_t>(std::lround(std::clamp(anim_load_percent_, 0.0f, 100.0f)));
     const float pct_pt = (display_pct >= 100) ? 36.0f : 42.0f;
     draw_text(
@@ -2293,7 +2341,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    // Full-width segmented memory bar.
+    // Full-width segmented memory bar with crisp hairline gaps between segments.
     const D2D1_RECT_F bar_rc = D2D1::RectF(rf(pad), rf(sx(182)), rf(w - pad), rf(sx(192)));
     const float bar_r = (bar_rc.bottom - bar_rc.top) * 0.5f;
     const D2D1_COLOR_F bar_border = lerp_color(
@@ -2323,8 +2371,16 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
             rt->PushLayer(D2D1::LayerParameters(bar_rc, bar_geom_.Get()), clip_layer_.Get());
             float bx = bar_rc.left;
             const float bar_w = bar_rc.right - bar_rc.left;
+            const float seg_gap = std::max(1.0f, rf(sx(2)) * 0.75f);
+            bool drew_any = false;
             const auto draw_seg = [&](float ratio, D2D1_COLOR_F col) {
                 const float seg_w = ratio * bar_w;
+                if (seg_w <= 0.5f) {
+                    return;
+                }
+                if (drew_any) {
+                    bx += seg_gap;
+                }
                 const float max_w = std::max(0.0f, bar_rc.right - bx);
                 const float sw = std::clamp(seg_w, 0.0f, max_w);
                 if (sw <= 0.25f) {
@@ -2333,6 +2389,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
                 solid_brush_->SetColor(col);
                 rt->FillRectangle(D2D1::RectF(bx, bar_rc.top, bx + sw, bar_rc.bottom), solid_brush_.Get());
                 bx += sw;
+                drew_any = true;
             };
             draw_seg(anim_active_ratio_, bar_active_col);
             draw_seg(anim_modified_ratio_, col_modified);
@@ -2359,9 +2416,12 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
         lx += val_w + rf(sx(14));
     };
 
-    draw_leg_item(state_accent, L"Active", MemoryEngine::format_bytes(snap_.active_bytes));
-    draw_leg_item(col_standby, L"Standby", MemoryEngine::format_bytes(snap_.standby_bytes));
-    draw_leg_item(rgba(84, 94, 114, 1.0f), L"Free", MemoryEngine::format_bytes(snap_.free_zero_bytes));
+    static const std::wstring kLblActive = L"Active";
+    static const std::wstring kLblStandby = L"Standby";
+    static const std::wstring kLblFree = L"Free";
+    draw_leg_item(state_accent, kLblActive, MemoryEngine::format_bytes(snap_.active_bytes));
+    draw_leg_item(col_standby, kLblStandby, MemoryEngine::format_bytes(snap_.standby_bytes));
+    draw_leg_item(rgba(84, 94, 114, 1.0f), kLblFree, MemoryEngine::format_bytes(snap_.free_zero_bytes));
 
     // Top Processes section.
     draw_text(
@@ -2396,20 +2456,22 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
             ControlId::BtnProcTrim1,
             ControlId::BtnProcTrim2
         };
-        for (size_t i = 0; i < top_processes_.size() && i < kMaxTopProcesses; ++i) {
+        const size_t proc_count = std::min(top_processes_.size(), kMaxTopProcesses);
+        for (size_t i = 0; i < proc_count; ++i) {
             const float y0 = rf(py0 + static_cast<int>(i) * pstep);
             const float y1 = y0 + rf(sx(28));
-            const float row_ht = get_anim_value(hover_anim_, trim_ids[i], 0.0f);
-            const float row_fl = trim_flash_[i];
+            const float row_ht = hover_anim_[ctrl_idx(trim_ids[i])];
+            const float row_fl = (trim_flash_pid_ != 0 && top_processes_[i].pid == trim_flash_pid_)
+                ? trim_flash_alpha_
+                : 0.0f;
             if (row_ht > 0.01f || row_fl > 0.01f) {
                 const D2D1_COLOR_F hover_bg = rgba(255, 255, 255, 0.035f * row_ht);
                 const D2D1_COLOR_F flash_bg = D2D1::ColorF(state_accent.r, state_accent.g, state_accent.b, 0.14f * row_fl);
-                const D2D1_COLOR_F row_bg = (row_fl > 0.01f) ? flash_bg : hover_bg;
                 fill_box(
                     rt,
                     D2D1::RectF(rf(pad - sx(8)), y0 - rf(sx(5)), rf(w - pad + sx(8)), y1 + rf(sx(5))),
                     rf(sx(8)),
-                    row_bg,
+                    (row_fl > 0.01f) ? flash_bg : hover_bg,
                     rgba(0, 0, 0, 0.0f),
                     0.0f
                 );
@@ -2432,7 +2494,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
                 col_sub,
                 DWRITE_TEXT_ALIGNMENT_TRAILING
             );
-            if (i + 1 < top_processes_.size() && i + 1 < kMaxTopProcesses) {
+            if (i + 1 < proc_count) {
                 draw_divider(rt, rf(pad), rf(w - pad), y1 + rf(sx(10)), rgba(255, 255, 255, 0.05f));
             }
         }
@@ -2442,10 +2504,6 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
 }
 
 void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
-    const auto pt_px = [&](float pt) -> float {
-        return pt * static_cast<float>(dpi_) / 72.0f;
-    };
-
     const int pad = sx(24);
     const int full_w = w - pad * 2;
     const int col_gap = sx(14);
@@ -2455,7 +2513,6 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
     const D2D1_COLOR_F col_accent = accent_color_;
     const D2D1_COLOR_F col_div = rgba(255, 255, 255, 0.07f);
 
-    // Section 1: Auto-Clean & Thresholds.
     draw_text(
         rt,
         L"AUTO-CLEAN",
@@ -2494,7 +2551,6 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
 
     draw_divider(rt, rf(pad), rf(w - pad), rf(sx(202)), col_div);
 
-    // Section 2: Deep Clean Targets.
     draw_text(
         rt,
         L"DEEP CLEAN TARGETS",
@@ -2507,7 +2563,6 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
 
     draw_divider(rt, rf(pad), rf(w - pad), rf(sx(302)), col_div);
 
-    // Section 3: System & Shortcut.
     draw_text(
         rt,
         L"SYSTEM & SHORTCUT",
@@ -2532,10 +2587,6 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
 }
 
 void MainWindow::paint_about(ID2D1RenderTarget* rt, int w) {
-    const auto pt_px = [&](float pt) -> float {
-        return pt * static_cast<float>(dpi_) / 72.0f;
-    };
-
     const int pad = sx(24);
     const D2D1_COLOR_F col_text = rgba(244, 247, 252, 1.0f);
     const D2D1_COLOR_F col_sub = rgba(176, 186, 202, 1.0f);
@@ -2625,13 +2676,17 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == msg_taskbar_created_ && msg_taskbar_created_ != 0) {
+        const std::wstring tip = make_tray_tooltip();
+        last_tray_pct_ = snap_.memory_load_percent;
+        last_tray_thresh_ = config_.auto_ram_percent_threshold;
+        last_tray_tooltip_ = tip;
         tray_.create(
             hwnd_,
             d2d_factory_.Get(),
             dwrite_factory_.Get(),
             snap_.memory_load_percent,
             config_.auto_ram_percent_threshold,
-            make_tray_tooltip()
+            tip
         );
         return 0;
     }
@@ -2651,13 +2706,17 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
             apply_dark_mica_chrome();
             snap_ = engine_.query_snapshot();
+            const std::wstring tip = make_tray_tooltip();
+            last_tray_pct_ = snap_.memory_load_percent;
+            last_tray_thresh_ = config_.auto_ram_percent_threshold;
+            last_tray_tooltip_ = tip;
             tray_.create(
                 hwnd_,
                 d2d_factory_.Get(),
                 dwrite_factory_.Get(),
                 snap_.memory_load_percent,
                 config_.auto_ram_percent_threshold,
-                make_tray_tooltip()
+                tip
             );
             RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers, config_.hotkey_vk);
             SetTimer(hwnd_, kTimerRefreshId, 1000, nullptr);
@@ -2701,10 +2760,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (wparam == VK_OEM_COMMA) {
                     switch_view(view_ == ViewMode::Settings ? ViewMode::Dashboard : ViewMode::Settings);
                     return 0;
-                } else if (wparam == '1') {
+                }
+                if (wparam == '1') {
                     start_clean_async(make_safe_options(), L"Safe Clean", ControlId::BtnSafeClean);
                     return 0;
-                } else if (wparam == '2') {
+                }
+                if (wparam == '2') {
                     start_clean_async(config_.deep_clean, L"Deep Clean", ControlId::BtnDeepClean);
                     return 0;
                 }
@@ -2715,6 +2776,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_SETTINGCHANGE:
             if (config_.sync_windows_accent) {
                 refresh_accent_color();
+                sync_animation_targets(false);
                 if (is_ui_active()) {
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
@@ -2726,9 +2788,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 POINT pt{};
                 if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
                     const ControlId hit = hit_test(pt);
-                    const bool disabled_clean =
-                        clean_busy_ && (hit == ControlId::BtnSafeClean || hit == ControlId::BtnDeepClean);
-                    if (hit != ControlId::None && !disabled_clean) {
+                    if (is_control_enabled(hit)) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -2754,7 +2814,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 mouse_tracked_ = true;
             }
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
-            const ControlId hit = hit_test(pt);
+            const ControlId raw_hit = hit_test(pt);
+            const ControlId hit = is_control_enabled(raw_hit) ? raw_hit : ControlId::None;
             if (hit != hovered_id_) {
                 hovered_id_ = hit;
                 ensure_anim_timer();
@@ -2778,7 +2839,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             if (hit == ControlId::None) {
                 ReleaseCapture();
                 SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-            } else {
+            } else if (is_control_enabled(hit)) {
                 pressed_id_ = hit;
                 SetCapture(hwnd_);
                 ensure_anim_timer();
@@ -2789,7 +2850,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_LBUTTONUP: {
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
-            const ControlId hit = hit_test(pt);
+            const ControlId raw_hit = hit_test(pt);
+            const ControlId hit = is_control_enabled(raw_hit) ? raw_hit : ControlId::None;
             const ControlId pressed = pressed_id_;
             pressed_id_ = ControlId::None;
             hovered_id_ = hit;
@@ -2836,8 +2898,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             break;
 
         case WM_SIZE:
-            if (wparam != SIZE_MINIMIZED) {
+            if (wparam == SIZE_MINIMIZED) {
+                clear_pointer_state();
+                stop_anim_timer();
+            } else {
                 rebuild_layout();
+                if (clean_busy_) {
+                    ensure_anim_timer();
+                }
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
@@ -2851,6 +2919,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 mouse_tracked_ = false;
                 if (capturing_hotkey_) {
                     capturing_hotkey_ = false;
+                    status_is_alert_ = false;
+                    status_line_ = make_ready_status();
                     rebuild_layout();
                 }
                 if (had_state) {
@@ -2875,6 +2945,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
             text_formats_.clear();
+            text_width_cache_.clear();
+            bg_grad_.Reset();
+            bg_grad_w_ = 0;
+            bg_grad_h_ = 0;
+            bar_geom_.Reset();
             update_window_region(new_w, new_h);
             tray_.refresh_icon();
             rebuild_layout();
@@ -2926,20 +3001,21 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case kMsgCleanDone: {
+            if (clean_thread_.joinable()) {
+                clean_thread_.join();
+            }
             std::unique_ptr<CleanDonePayload> done(reinterpret_cast<CleanDonePayload*>(lparam));
             clean_busy_ = false;
             clean_trigger_btn_ = ControlId::None;
             if (done) {
                 const CleanReport& rep = done->report;
                 snap_ = done->snap;
-                tray_.update(snap_.memory_load_percent, config_.auto_ram_percent_threshold, make_tray_tooltip());
+                update_tray_if_changed();
                 status_is_alert_ = (rep.steps_failed > 0);
 
                 const uint64_t gained = (rep.avail_delta_bytes > 0)
                     ? static_cast<uint64_t>(rep.avail_delta_bytes)
                     : 0ULL;
-                session_reclaimed_bytes_ += gained;
-                ++session_clean_count_;
                 config_.lifetime_reclaimed_bytes += gained;
                 ++config_.lifetime_clean_count;
                 save_config(ini_path_, config_);
@@ -2959,7 +3035,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                         rep.steps_failed
                     );
                 }
-                clean_flash_ = 1.0f;
+                if (is_ui_active()) {
+                    clean_flash_ = 1.0f;
+                }
             }
             if (is_ui_active()) {
                 if (view_ == ViewMode::Dashboard) {
@@ -2968,6 +3046,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 rebuild_layout();
                 sync_animation_targets(false);
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            } else {
+                rebuild_layout();
             }
             return 0;
         }
@@ -3017,8 +3097,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     handle_click(ControlId::ChkLowPrioStandby);
                     break;
                 case kCmdOpenSettings:
-                    ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
-                    SetForegroundWindow(hwnd_);
+                    show_from_tray();
                     switch_view(ViewMode::Settings);
                     break;
                 case kCmdCheckUpdate:
@@ -3046,18 +3125,17 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 std::lock_guard<std::mutex> lock(update_bridge_->mu);
                 update_bridge_->hwnd = nullptr;
             }
+            drain_posted_payloads<UpdateInfo>(hwnd_, kMsgUpdateCheckDone);
+            drain_posted_payloads<UpdateInstallResult>(hwnd_, kMsgUpdateInstallDone);
+            drain_posted_payloads<CleanDonePayload>(hwnd_, kMsgCleanDone);
+
             KillTimer(hwnd_, kTimerRefreshId);
             stop_anim_timer();
             UnregisterHotKey(hwnd_, kHotkeyId);
             tray_.destroy();
             text_formats_.clear();
-            bg_grad_.Reset();
-            bg_grad_w_ = 0;
-            bg_grad_h_ = 0;
-            bar_geom_.Reset();
-            clip_layer_.Reset();
-            solid_brush_.Reset();
-            dc_rt_.Reset();
+            text_width_cache_.clear();
+            reset_device_resources();
             release_backbuffer();
             PostQuitMessage(0);
             return 0;

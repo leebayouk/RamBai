@@ -10,11 +10,12 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -74,8 +75,11 @@ private:
         ChkMinimizeOnClose,
         ChkSyncAccent,
         ChkAutoCheckUpdates,
-        BtnHotkeyCapture
+        BtnHotkeyCapture,
+        Count
     };
+
+    static constexpr size_t kControlCount = static_cast<size_t>(ControlId::Count);
 
     enum class ItemKind : uint8_t {
         Button,
@@ -125,6 +129,23 @@ private:
         }
     };
 
+    struct TextWidthKey {
+        int px_tenths = 0;
+        int weight = 0;
+        std::wstring text;
+
+        bool operator==(const TextWidthKey&) const noexcept = default;
+    };
+
+    struct TextWidthKeyHash {
+        size_t operator()(const TextWidthKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.px_tenths);
+            h = h * 31u + static_cast<size_t>(k.weight);
+            h = h * 31u + std::hash<std::wstring>{}(k.text);
+            return h;
+        }
+    };
+
     struct UpdateBridge {
         std::mutex mu;
         HWND hwnd = nullptr;
@@ -135,6 +156,7 @@ private:
 
     bool init_d2d();
     void ensure_render_target();
+    void reset_device_resources() noexcept;
     void ensure_backbuffer(HDC ref_dc, int w, int h);
     void release_backbuffer() noexcept;
     void apply_dark_mica_chrome();
@@ -144,16 +166,27 @@ private:
     void rebuild_layout();
     void switch_view(ViewMode next_view);
     [[nodiscard]] bool is_ui_active() const noexcept;
+    [[nodiscard]] bool is_control_enabled(ControlId id) const noexcept;
+    void clear_pointer_state() noexcept;
     void hide_to_tray();
     void show_from_tray();
     void refresh_telemetry();
     void refresh_top_processes();
+    void update_tray_if_changed(bool force = false);
     bool evaluate_auto_clean();
+    [[nodiscard]] D2D1_COLOR_F target_state_color() const noexcept;
+    void compute_memory_ratios(float& active_out, float& mod_out, float& standby_out) const noexcept;
     void sync_animation_targets(bool snap_immediately);
     void ensure_anim_timer();
     void stop_anim_timer() noexcept;
     void step_animations();
-    [[nodiscard]] float get_anim_value(const std::unordered_map<int, float>& map, ControlId id, float fallback) const noexcept;
+    [[nodiscard]] static size_t ctrl_idx(ControlId id) noexcept {
+        const size_t idx = static_cast<size_t>(id);
+        return (idx < kControlCount) ? idx : 0u;
+    }
+    [[nodiscard]] float pt_px(float pt) const noexcept {
+        return pt * static_cast<float>(dpi_) / 72.0f;
+    }
     IDWriteTextFormat* get_text_format(
         float font_px,
         DWRITE_FONT_WEIGHT weight,
@@ -187,6 +220,7 @@ private:
     );
     void draw_divider(ID2D1RenderTarget* rt, float x0, float x1, float y, D2D1_COLOR_F color);
     [[nodiscard]] std::wstring make_tray_tooltip() const;
+    [[nodiscard]] std::wstring make_ready_status() const;
     [[nodiscard]] CleanOptions make_safe_options() const noexcept;
     void start_clean_async(const CleanOptions& opts, std::wstring tag, ControlId trigger_btn);
     void handle_trim_process(size_t index);
@@ -230,6 +264,7 @@ private:
     D2D1_RECT_F bar_geom_rc_{};
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     std::unordered_map<TextFormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>, TextFormatKeyHash> text_formats_;
+    std::unordered_map<TextWidthKey, float, TextWidthKeyHash> text_width_cache_;
     std::wstring ui_font_family_ = L"Segoe UI";
 
     HDC back_dc_ = nullptr;
@@ -241,8 +276,8 @@ private:
 
     MemorySnapshot snap_{};
     std::vector<ProcessMemoryEntry> top_processes_;
-    uint64_t session_reclaimed_bytes_ = 0;
-    uint32_t session_clean_count_ = 0;
+    size_t last_layout_proc_count_ = static_cast<size_t>(-1);
+    int header_brand_right_ = 0;
 
     bool anim_timer_active_ = false;
     bool anim_initialized_ = false;
@@ -254,13 +289,18 @@ private:
     float anim_standby_ratio_ = 0.0f;
     float clean_flash_ = 0.0f;
     float clean_pulse_phase_ = 0.0f;
-    float trim_flash_[3]{0.0f, 0.0f, 0.0f};
+    DWORD trim_flash_pid_ = 0;
+    float trim_flash_alpha_ = 0.0f;
     D2D1_COLOR_F anim_state_col_{};
-    std::unordered_map<int, float> hover_anim_;
-    std::unordered_map<int, float> press_anim_;
-    std::unordered_map<int, float> toggle_anim_;
+    std::array<float, kControlCount> hover_anim_{};
+    std::array<float, kControlCount> press_anim_{};
+    std::array<float, kControlCount> toggle_anim_{};
 
     TrayIcon tray_{};
+    uint32_t last_tray_pct_ = 999;
+    uint32_t last_tray_thresh_ = 0;
+    std::wstring last_tray_tooltip_;
+
     std::wstring status_line_;
     bool status_is_alert_ = false;
     std::chrono::steady_clock::time_point last_auto_clean_{};

@@ -591,13 +591,13 @@ std::wstring MemoryEngine::to_lower_copy(std::wstring_view text) {
 }
 
 std::wstring MemoryEngine::format_bytes(uint64_t bytes) {
+    constexpr uint64_t kGiBBytes = 1024ULL * 1024ULL * 1024ULL;
     constexpr double kMiB = 1024.0 * 1024.0;
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-    const double mb = static_cast<double>(bytes) / kMiB;
-    if (mb >= 1023.5) {
+    if (bytes >= kGiBBytes) {
         return std::format(L"{:.2f} GB", static_cast<double>(bytes) / kGiB);
     }
-    return std::format(L"{:.0f} MB", mb);
+    return std::format(L"{:.0f} MB", static_cast<double>(bytes) / kMiB);
 }
 
 std::wstring MemoryEngine::format_signed_mb(int64_t delta_bytes) {

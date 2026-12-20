@@ -91,7 +91,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
-    if (cleanup_pid != 0) {
+    if (cleanup_pid != 0 && cleanup_pid != GetCurrentProcessId()) {
         if (ScopedHandle old_proc(OpenProcess(SYNCHRONIZE, FALSE, cleanup_pid)); old_proc) {
             WaitForSingleObject(old_proc.get(), 5000);
         }
