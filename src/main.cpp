@@ -70,6 +70,8 @@ int run_cli_mode(rambai::MemoryEngine& engine, const rambai::AppConfig& cfg, std
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     DWORD cleanup_pid = 0;
     bool force_minimized = false;
     std::wstring cli_cmd;

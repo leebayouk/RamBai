@@ -139,6 +139,7 @@ private:
     void release_backbuffer() noexcept;
     void apply_dark_mica_chrome();
     void update_window_region(int w, int h);
+    void clamp_window_to_monitor();
     void refresh_accent_color() noexcept;
     void rebuild_layout();
     void switch_view(ViewMode next_view);
@@ -159,6 +160,11 @@ private:
         DWRITE_TEXT_ALIGNMENT h_align,
         DWRITE_PARAGRAPH_ALIGNMENT v_align,
         bool wrap
+    );
+    [[nodiscard]] float measure_text_width(
+        const std::wstring& text,
+        float font_px,
+        DWRITE_FONT_WEIGHT weight
     );
     void draw_text(
         ID2D1RenderTarget* rt,
@@ -247,6 +253,8 @@ private:
     float anim_modified_ratio_ = 0.0f;
     float anim_standby_ratio_ = 0.0f;
     float clean_flash_ = 0.0f;
+    float clean_pulse_phase_ = 0.0f;
+    float trim_flash_[3]{0.0f, 0.0f, 0.0f};
     D2D1_COLOR_F anim_state_col_{};
     std::unordered_map<int, float> hover_anim_;
     std::unordered_map<int, float> press_anim_;

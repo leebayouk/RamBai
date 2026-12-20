@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -50,20 +51,28 @@ private:
     HANDLE handle_ = nullptr;
 };
 
-std::vector<DWORD> enumerate_pids() {
-    std::vector<DWORD> pids(1024);
+void enumerate_pids_into(std::vector<DWORD>& pids) {
+    if (pids.size() < 1024) {
+        pids.resize(1024);
+    }
     for (int attempt = 0; attempt < 5; ++attempt) {
         DWORD needed = 0;
         if (!EnumProcesses(pids.data(), static_cast<DWORD>(pids.size() * sizeof(DWORD)), &needed)) {
-            return {};
+            pids.clear();
+            return;
         }
         const size_t count = static_cast<size_t>(needed) / sizeof(DWORD);
         if (count < pids.size()) {
             pids.resize(count);
-            return pids;
+            return;
         }
         pids.resize(pids.size() * 2);
     }
+}
+
+std::vector<DWORD> enumerate_pids() {
+    std::vector<DWORD> pids;
+    enumerate_pids_into(pids);
     return pids;
 }
 
@@ -111,7 +120,7 @@ MemorySnapshot MemoryEngine::query_snapshot() const noexcept {
         snap.avail_phys_bytes = ms.ullAvailPhys;
         snap.total_commit_bytes = ms.ullTotalPageFile;
         snap.avail_commit_bytes = ms.ullAvailPageFile;
-        snap.memory_load_percent = ms.dwMemoryLoad;
+        snap.memory_load_percent = std::min<uint32_t>(ms.dwMemoryLoad, 100u);
     }
 
     if (api_.query_sys_info) {
@@ -410,15 +419,17 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
     }
 
     const DWORD self_pid = GetCurrentProcessId();
-    const auto pids = enumerate_pids();
+    thread_local std::vector<DWORD> pids;
+    enumerate_pids_into(pids);
 
     struct Candidate {
         DWORD pid = 0;
         uint64_t working_set_bytes = 0;
     };
 
-    std::vector<Candidate> candidates;
-    candidates.reserve(pids.size());
+    const size_t top_cap = std::min<size_t>(max_count + 4, 16);
+    std::array<Candidate, 16> top{};
+    size_t top_count = 0;
 
     for (DWORD pid : pids) {
         if (pid == 0 || pid == 4 || pid == self_pid) {
@@ -435,23 +446,28 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
             continue;
         }
 
-        candidates.push_back(Candidate{pid, static_cast<uint64_t>(pmc.WorkingSetSize)});
+        const uint64_t ws = static_cast<uint64_t>(pmc.WorkingSetSize);
+        if (top_count == top_cap && ws <= top[top_count - 1].working_set_bytes) {
+            continue;
+        }
+
+        size_t pos = top_count;
+        if (pos < top_cap) {
+            ++top_count;
+        } else {
+            pos = top_cap - 1;
+        }
+        while (pos > 0 && ws > top[pos - 1].working_set_bytes) {
+            top[pos] = top[pos - 1];
+            --pos;
+        }
+        top[pos] = Candidate{pid, ws};
     }
 
-    const size_t top_window = std::min(candidates.size(), max_count + 4);
-    std::partial_sort(
-        candidates.begin(),
-        candidates.begin() + static_cast<std::ptrdiff_t>(top_window),
-        candidates.end(),
-        [](const Candidate& a, const Candidate& b) {
-            return a.working_set_bytes > b.working_set_bytes;
-        }
-    );
-
     std::vector<ProcessMemoryEntry> entries;
-    entries.reserve(max_count);
-    for (size_t i = 0; i < top_window && entries.size() < max_count; ++i) {
-        UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, candidates[i].pid));
+    entries.reserve(std::min(max_count, top_count));
+    for (size_t i = 0; i < top_count && entries.size() < max_count; ++i) {
+        UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, top[i].pid));
         if (!proc) {
             continue;
         }
@@ -460,9 +476,9 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
             continue;
         }
         entries.push_back(ProcessMemoryEntry{
-            candidates[i].pid,
+            top[i].pid,
             std::move(base),
-            candidates[i].working_set_bytes
+            top[i].working_set_bytes
         });
     }
     return entries;
@@ -577,10 +593,11 @@ std::wstring MemoryEngine::to_lower_copy(std::wstring_view text) {
 std::wstring MemoryEngine::format_bytes(uint64_t bytes) {
     constexpr double kMiB = 1024.0 * 1024.0;
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-    if (bytes >= static_cast<uint64_t>(kGiB)) {
+    const double mb = static_cast<double>(bytes) / kMiB;
+    if (mb >= 1023.5) {
         return std::format(L"{:.2f} GB", static_cast<double>(bytes) / kGiB);
     }
-    return std::format(L"{:.0f} MB", static_cast<double>(bytes) / kMiB);
+    return std::format(L"{:.0f} MB", mb);
 }
 
 std::wstring MemoryEngine::format_signed_mb(int64_t delta_bytes) {

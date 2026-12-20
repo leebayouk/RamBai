@@ -424,6 +424,42 @@ IDWriteTextFormat* MainWindow::get_text_format(
     return raw;
 }
 
+float MainWindow::measure_text_width(
+    const std::wstring& text,
+    float font_px,
+    DWRITE_FONT_WEIGHT weight
+) {
+    if (!dwrite_factory_ || text.empty()) {
+        return 0.0f;
+    }
+    IDWriteTextFormat* fmt = get_text_format(
+        font_px,
+        weight,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false
+    );
+    if (!fmt) {
+        return 0.0f;
+    }
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_factory_->CreateTextLayout(
+            text.c_str(),
+            static_cast<UINT32>(text.size()),
+            fmt,
+            1000.0f,
+            100.0f,
+            &layout
+        ))) {
+        return 0.0f;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) {
+        return 0.0f;
+    }
+    return metrics.widthIncludingTrailingWhitespace;
+}
+
 void MainWindow::draw_text(
     ID2D1RenderTarget* rt,
     const std::wstring& text,
@@ -643,6 +679,32 @@ void MainWindow::update_window_region(int w, int h) {
     }
 }
 
+void MainWindow::clamp_window_to_monitor() {
+    if (!hwnd_ || IsIconic(hwnd_)) {
+        return;
+    }
+    RECT wr{};
+    if (!GetWindowRect(hwnd_, &wr)) {
+        return;
+    }
+    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        return;
+    }
+    const RECT& work = mi.rcWork;
+    const int win_w = wr.right - wr.left;
+    const int win_h = wr.bottom - wr.top;
+    const int max_x = std::max<int>(work.left, work.right - win_w);
+    const int max_y = std::max<int>(work.top, work.bottom - win_h);
+    const int nx = std::clamp<int>(wr.left, work.left, max_x);
+    const int ny = std::clamp<int>(wr.top, work.top, max_y);
+    if (nx != wr.left || ny != wr.top) {
+        SetWindowPos(hwnd_, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     if (!init_d2d()) {
         return false;
@@ -802,6 +864,10 @@ void MainWindow::sync_animation_targets(bool snap_immediately) {
         anim_standby_ratio_ = target_standby;
         anim_state_col_ = target_state_col;
         clean_flash_ = 0.0f;
+        clean_pulse_phase_ = 0.0f;
+        for (float& f : trim_flash_) {
+            f = 0.0f;
+        }
         for (const auto& item : items_) {
             const int key = static_cast<int>(item.id);
             if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
@@ -918,6 +984,18 @@ void MainWindow::step_animations() {
     any_active |= damp_towards(anim_modified_ratio_, target_mod, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(anim_standby_ratio_, target_standby, 9.0f, dt, 0.0005f);
     any_active |= damp_towards(clean_flash_, 0.0f, 5.5f, dt, 0.005f);
+    for (float& f : trim_flash_) {
+        any_active |= damp_towards(f, 0.0f, 6.5f, dt, 0.005f);
+    }
+    if (clean_busy_) {
+        clean_pulse_phase_ += dt * 4.5f;
+        if (clean_pulse_phase_ > std::numbers::pi_v<float> * 2.0f) {
+            clean_pulse_phase_ -= std::numbers::pi_v<float> * 2.0f;
+        }
+        any_active = true;
+    } else if (clean_pulse_phase_ != 0.0f) {
+        clean_pulse_phase_ = 0.0f;
+    }
     any_active |= damp_towards(anim_state_col_.r, target_state_col.r, 8.0f, dt, 0.003f);
     any_active |= damp_towards(anim_state_col_.g, target_state_col.g, 8.0f, dt, 0.003f);
     any_active |= damp_towards(anim_state_col_.b, target_state_col.b, 8.0f, dt, 0.003f);
@@ -1081,9 +1159,9 @@ void MainWindow::rebuild_layout() {
         add_tog(ControlId::ChkAutoSafeOnly, 0, sx(114), L"Auto-Clean Safe Only", config_.auto_clean_safe_only);
         add_tog(ControlId::ChkLowPrioStandby, 1, sx(114), L"Low-Priority Standby", config_.deep_clean.low_priority_standby_only);
 
-        const int step_w = sx(24);
+        const int step_w = sx(22);
         const int step_h = sx(22);
-        const int val_w = sx(56);
+        const int val_w = sx(62);
         auto add_stepper = [&](int col, int y, ControlId minus_id, ControlId plus_id) {
             const int col_r = pad + col * (col_w + col_gap) + col_w;
             items_.push_back({
@@ -1114,7 +1192,7 @@ void MainWindow::rebuild_layout() {
         add_stepper(1, sx(174), ControlId::BtnStepCooldownMinus, ControlId::BtnStepCooldownPlus);
 
         // Section 2: Deep Clean Targets (2x3 checkboxes).
-        const int chk_y0 = sx(228);
+        const int chk_y0 = sx(227);
         const int chk_h = sx(22);
         const int chk_step = sx(23);
         auto add_chk = [&](ControlId id, int col, int row, const wchar_t* label, bool checked) {
@@ -1131,14 +1209,14 @@ void MainWindow::rebuild_layout() {
         add_chk(ControlId::ChkRegistry, 1, 2, L"Registry Cache", config_.deep_clean.registry_cache);
 
         // Section 3: System & Shortcut.
-        add_tog(ControlId::ChkRunAtStartup, 0, sx(330), L"Run at Startup", startup_enabled_);
-        add_tog(ControlId::ChkStartMinimized, 1, sx(330), L"Start Minimized", config_.start_minimized);
-        add_tog(ControlId::ChkMinimizeOnClose, 0, sx(356), L"Hide to Tray on Close", config_.minimize_on_close);
-        add_tog(ControlId::ChkAutoProtectForeground, 1, sx(356), L"Protect Active App", config_.deep_clean.auto_protect_foreground);
+        add_tog(ControlId::ChkRunAtStartup, 0, sx(332), L"Run at Startup", startup_enabled_);
+        add_tog(ControlId::ChkStartMinimized, 1, sx(332), L"Start Minimized", config_.start_minimized);
+        add_tog(ControlId::ChkMinimizeOnClose, 0, sx(357), L"Hide to Tray on Close", config_.minimize_on_close);
+        add_tog(ControlId::ChkAutoProtectForeground, 1, sx(357), L"Protect Active App", config_.deep_clean.auto_protect_foreground);
         add_tog(ControlId::ChkSyncAccent, 0, sx(382), L"Sync Windows Accent", config_.sync_windows_accent);
         add_tog(ControlId::ChkAutoCheckUpdates, 1, sx(382), L"Auto Check Updates", config_.auto_check_updates);
 
-        const int hk_y = sx(412);
+        const int hk_y = sx(414);
         const std::wstring hk_label = capturing_hotkey_
             ? L"Press Key Combo..."
             : format_hotkey(config_.hotkey_modifiers, config_.hotkey_vk);
@@ -1304,8 +1382,17 @@ void MainWindow::refresh_telemetry() {
 
     if (!auto_cleaned && is_ui_active()) {
         if (view_ == ViewMode::Dashboard) {
-            refresh_top_processes();
-            rebuild_layout();
+            const bool hovering_trim =
+                hovered_id_ == ControlId::BtnProcTrim0 ||
+                hovered_id_ == ControlId::BtnProcTrim1 ||
+                hovered_id_ == ControlId::BtnProcTrim2 ||
+                pressed_id_ == ControlId::BtnProcTrim0 ||
+                pressed_id_ == ControlId::BtnProcTrim1 ||
+                pressed_id_ == ControlId::BtnProcTrim2;
+            if (!hovering_trim) {
+                refresh_top_processes();
+                rebuild_layout();
+            }
         }
         sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1364,10 +1451,12 @@ void MainWindow::start_clean_async(const CleanOptions& opts, std::wstring tag, C
 
     clean_busy_ = true;
     clean_trigger_btn_ = trigger_btn;
+    clean_pulse_phase_ = 0.0f;
     status_is_alert_ = false;
     status_line_ = tag + L"...";
     rebuild_layout();
     if (is_ui_active()) {
+        ensure_anim_timer();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -1409,6 +1498,10 @@ void MainWindow::handle_trim_process(size_t index) {
             target.name,
             MemoryEngine::format_bytes(gained)
         );
+        if (index < kMaxTopProcesses) {
+            trim_flash_[index] = 1.0f;
+        }
+        clean_flash_ = 0.55f;
     } else {
         status_is_alert_ = true;
         status_line_ = std::format(L"Could not trim {}", target.name);
@@ -1852,14 +1945,14 @@ void MainWindow::paint(HDC hdc) {
 
         const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
         const std::wstring meta_badge = std::format(
-            L"{}  •  v{}",
+            L"{} • v{}",
             elevated ? L"Admin" : L"Limited",
             kAppVersionW
         );
         const D2D1_RECT_F badge_rc = D2D1::RectF(
-            rf(pad + sx(108)),
+            rf(pad + sx(106)),
             rf(sx(17)),
-            rf(pad + sx(224)),
+            rf(pad + sx(226)),
             rf(sx(39))
         );
         fill_box(
@@ -1935,28 +2028,54 @@ void MainWindow::paint(HDC hdc) {
                 }
             } else if (item.kind == ItemKind::Button || item.kind == ItemKind::CompactButton) {
                 const bool compact = (item.kind == ItemKind::CompactButton);
+                const bool is_clean_btn = (item.id == ControlId::BtnSafeClean || item.id == ControlId::BtnDeepClean);
+                const bool is_active_clean = clean_busy_ && is_clean_btn && (clean_trigger_btn_ == item.id);
+                const bool is_dimmed_clean = clean_busy_ && is_clean_btn && !is_active_clean;
+                const float eff_ht = (clean_busy_ && is_clean_btn) ? 0.0f : ht;
+                const float eff_pt = (clean_busy_ && is_clean_btn) ? 0.0f : pt;
+
                 const D2D1_COLOR_F base_fill = item.is_primary ? col_accent : col_btn;
                 const D2D1_COLOR_F target_fill = item.is_primary
                     ? col_accent_hover
                     : (item.is_danger_hover ? col_danger : col_btn_hover);
-                D2D1_COLOR_F fill = lerp_color(base_fill, target_fill, ht);
-                fill = scale_rgb(fill, 1.0f - 0.10f * pt);
-                const D2D1_COLOR_F border = item.is_primary
+                D2D1_COLOR_F fill = lerp_color(base_fill, target_fill, eff_ht);
+                if (is_active_clean) {
+                    const float pulse = 0.5f + 0.5f * std::sin(clean_pulse_phase_);
+                    fill = lerp_color(fill, item.is_primary ? col_accent_hover : rgba(52, 62, 82, 0.96f), pulse * 0.65f);
+                }
+                fill = scale_rgb(fill, 1.0f - 0.10f * eff_pt);
+                if (is_dimmed_clean) {
+                    fill.a *= 0.55f;
+                }
+                D2D1_COLOR_F border = item.is_primary
                     ? rgba(255, 255, 255, 0.18f)
-                    : lerp_color(col_border, rgba(255, 255, 255, 0.24f), ht);
-                const D2D1_COLOR_F txt_col = item.is_primary ? contrast_text_for(fill) : col_text;
-                fill_box(dc_rt_.Get(), r, rf(sx(compact ? 8 : 10)), fill, border);
+                    : lerp_color(col_border, rgba(255, 255, 255, 0.24f), eff_ht);
+                if (is_active_clean) {
+                    border = D2D1::ColorF(col_accent.r, col_accent.g, col_accent.b, 0.72f);
+                } else if (is_dimmed_clean) {
+                    border.a *= 0.55f;
+                }
+                D2D1_COLOR_F txt_col = item.is_primary ? contrast_text_for(fill) : col_text;
+                if (is_dimmed_clean) {
+                    txt_col.a *= 0.62f;
+                }
+                const float btn_r = rf(sx(compact ? 8 : 10));
+                fill_box(dc_rt_.Get(), r, btn_r, fill, border);
 
                 if (item.icon == ButtonIcon::SafeClean || item.icon == ButtonIcon::DeepClean) {
                     const float icon_sz = rf(sx(14));
-                    const float mid_x = (r.left + r.right) * 0.5f;
+                    const float icon_gap = rf(sx(8));
+                    const float label_px = pt_px(10.0f);
+                    const float text_w = measure_text_width(item.label, label_px, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                    const float group_w = icon_sz + icon_gap + text_w;
+                    const float start_x = r.left + std::max(rf(sx(12)), ((r.right - r.left) - group_w) * 0.5f);
+                    const float icon_cx = start_x + icon_sz * 0.5f;
                     const float mid_y = (r.top + r.bottom) * 0.5f;
-                    const float icon_x = mid_x - rf(sx(46));
                     draw_clean_icon(
                         dc_rt_.Get(),
                         solid_brush_.Get(),
                         round_stroke_.Get(),
-                        icon_x,
+                        icon_cx,
                         mid_y,
                         icon_sz,
                         item.icon == ButtonIcon::DeepClean,
@@ -1965,9 +2084,9 @@ void MainWindow::paint(HDC hdc) {
                     draw_text(
                         dc_rt_.Get(),
                         item.label,
-                        pt_px(10.0f),
+                        label_px,
                         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        D2D1::RectF(icon_x + rf(sx(14)), r.top, r.right - rf(sx(10)), r.bottom),
+                        D2D1::RectF(start_x + icon_sz + icon_gap, r.top, r.right - rf(sx(8)), r.bottom),
                         txt_col,
                         DWRITE_TEXT_ALIGNMENT_LEADING
                     );
@@ -2076,7 +2195,7 @@ void MainWindow::paint_footer(ID2D1RenderTarget* rt, int w) {
 
     const bool has_update_pill =
         (view_ == ViewMode::Dashboard) && (pending_update_.update_available || (update_busy_ && update_installing_));
-    const float right_limit = has_update_pill ? rf(w - pad - sx(114)) : rf(w - pad - sx(166));
+    const float right_limit = has_update_pill ? rf(w - pad - sx(114)) : rf(w - pad - sx(174));
 
     draw_text(
         rt,
@@ -2122,19 +2241,20 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     const D2D1_COLOR_F state_accent = (anim_state_col_.a > 0.0f) ? anim_state_col_ : col_active;
     const D2D1_COLOR_F bar_active_col = lerp_color(state_accent, rgba(164, 244, 248, 1.0f), clean_flash_ * 0.55f);
 
-    // Split Hero: Large percentage left + Memory details right.
+    // Split Hero: Large percentage left + Memory details right (auto-scales at 100% to avoid clipping).
     const uint32_t display_pct = static_cast<uint32_t>(std::lround(std::clamp(anim_load_percent_, 0.0f, 100.0f)));
+    const float pct_pt = (display_pct >= 100) ? 36.0f : 42.0f;
     draw_text(
         rt,
         std::format(L"{}%", display_pct),
-        pt_px(44.0f),
+        pt_px(pct_pt),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        D2D1::RectF(rf(pad), rf(sx(74)), rf(pad + sx(178)), rf(sx(168))),
+        D2D1::RectF(rf(pad), rf(sx(74)), rf(pad + sx(174)), rf(sx(168))),
         col_text,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    const float meta_x = rf(pad + sx(184));
+    const float meta_x = rf(pad + sx(180));
     const float meta_r = rf(w - pad);
     const uint64_t used_phys =
         (snap_.total_phys_bytes >= snap_.avail_phys_bytes)
@@ -2221,22 +2341,27 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
         }
     }
 
-    // Inline memory breakdown legend.
-    const std::wstring legend = std::format(
-        L"Active: {}   •   Standby: {}   •   Free: {}",
-        MemoryEngine::format_bytes(snap_.active_bytes),
-        MemoryEngine::format_bytes(snap_.standby_bytes),
-        MemoryEngine::format_bytes(snap_.free_zero_bytes)
-    );
-    draw_text(
-        rt,
-        legend,
-        pt_px(8.8f),
-        DWRITE_FONT_WEIGHT_NORMAL,
-        D2D1::RectF(rf(pad), rf(sx(202)), rf(w - pad), rf(sx(224))),
-        col_sub,
-        DWRITE_TEXT_ALIGNMENT_LEADING
-    );
+    // Color-coded inline memory breakdown legend matching bar segments.
+    const float leg_y = rf(sx(202));
+    const float leg_h = rf(sx(22));
+    const float dot_r = rf(sx(3));
+    const float leg_px = pt_px(8.6f);
+    float lx = rf(pad);
+    const auto draw_leg_item = [&](D2D1_COLOR_F dot_col, const std::wstring& lbl, const std::wstring& val) {
+        solid_brush_->SetColor(dot_col);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx + dot_r, leg_y + leg_h * 0.5f), dot_r, dot_r), solid_brush_.Get());
+        lx += dot_r * 2.0f + rf(sx(6));
+        const float lbl_w = measure_text_width(lbl, leg_px, DWRITE_FONT_WEIGHT_NORMAL) + rf(sx(4));
+        draw_text(rt, lbl, leg_px, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(lx, leg_y, lx + lbl_w + rf(sx(4)), leg_y + leg_h), col_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+        lx += lbl_w;
+        const float val_w = measure_text_width(val, leg_px, DWRITE_FONT_WEIGHT_SEMI_BOLD) + rf(sx(4));
+        draw_text(rt, val, leg_px, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(lx, leg_y, std::min(rf(w - pad), lx + val_w + rf(sx(4))), leg_y + leg_h), col_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        lx += val_w + rf(sx(14));
+    };
+
+    draw_leg_item(state_accent, L"Active", MemoryEngine::format_bytes(snap_.active_bytes));
+    draw_leg_item(col_standby, L"Standby", MemoryEngine::format_bytes(snap_.standby_bytes));
+    draw_leg_item(rgba(84, 94, 114, 1.0f), L"Free", MemoryEngine::format_bytes(snap_.free_zero_bytes));
 
     // Top Processes section.
     draw_text(
@@ -2275,12 +2400,16 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
             const float y0 = rf(py0 + static_cast<int>(i) * pstep);
             const float y1 = y0 + rf(sx(28));
             const float row_ht = get_anim_value(hover_anim_, trim_ids[i], 0.0f);
-            if (row_ht > 0.01f) {
+            const float row_fl = trim_flash_[i];
+            if (row_ht > 0.01f || row_fl > 0.01f) {
+                const D2D1_COLOR_F hover_bg = rgba(255, 255, 255, 0.035f * row_ht);
+                const D2D1_COLOR_F flash_bg = D2D1::ColorF(state_accent.r, state_accent.g, state_accent.b, 0.14f * row_fl);
+                const D2D1_COLOR_F row_bg = (row_fl > 0.01f) ? flash_bg : hover_bg;
                 fill_box(
                     rt,
                     D2D1::RectF(rf(pad - sx(8)), y0 - rf(sx(5)), rf(w - pad + sx(8)), y1 + rf(sx(5))),
                     rf(sx(8)),
-                    rgba(255, 255, 255, 0.035f * row_ht),
+                    row_bg,
                     rgba(0, 0, 0, 0.0f),
                     0.0f
                 );
@@ -2337,8 +2466,8 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    const float step_w = rf(sx(24));
-    const float val_w = rf(sx(56));
+    const float step_w = rf(sx(22));
+    const float val_w = rf(sx(62));
     auto draw_step_label = [&](int col, int y, const wchar_t* label, const std::wstring& val) {
         const float col_l = rf(pad + col * (col_w + col_gap));
         const float col_r = col_l + rf(col_w);
@@ -2346,8 +2475,16 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         const float val_l = val_r - val_w;
         const float y0 = rf(y);
         const float y1 = y0 + rf(sx(22));
+        fill_box(
+            rt,
+            D2D1::RectF(val_l - step_w, y0, col_r, y1),
+            rf(sx(8)),
+            rgba(255, 255, 255, 0.03f),
+            rgba(255, 255, 255, 0.07f),
+            1.0f
+        );
         draw_text(rt, label, pt_px(8.6f), DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(col_l, y0, val_l - step_w - rf(sx(4)), y1), col_sub, DWRITE_TEXT_ALIGNMENT_LEADING);
-        draw_text(rt, val, pt_px(8.6f), DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(val_l, y0, val_r, y1), col_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text(rt, val, pt_px(8.4f), DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(val_l, y0, val_r, y1), col_text, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
     draw_step_label(0, sx(146), L"RAM Limit", std::format(L"{}%", config_.auto_ram_percent_threshold));
@@ -2368,7 +2505,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    draw_divider(rt, rf(pad), rf(w - pad), rf(sx(304)), col_div);
+    draw_divider(rt, rf(pad), rf(w - pad), rf(sx(302)), col_div);
 
     // Section 3: System & Shortcut.
     draw_text(
@@ -2376,7 +2513,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         L"SYSTEM & SHORTCUT",
         pt_px(8.0f),
         DWRITE_FONT_WEIGHT_BOLD,
-        D2D1::RectF(rf(pad), rf(sx(308)), rf(w - pad), rf(sx(324))),
+        D2D1::RectF(rf(pad), rf(sx(310)), rf(w - pad), rf(sx(326))),
         col_accent,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2386,7 +2523,7 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         L"Global Safe-Clean Shortcut",
         pt_px(8.8f),
         DWRITE_FONT_WEIGHT_NORMAL,
-        D2D1::RectF(rf(pad), rf(sx(412)), rf(w - pad - sx(192)), rf(sx(438))),
+        D2D1::RectF(rf(pad), rf(sx(414)), rf(w - pad - sx(192)), rf(sx(440))),
         col_sub,
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
@@ -2560,9 +2697,17 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             } else if (msg == WM_KEYDOWN && wparam == VK_F5) {
                 refresh_telemetry();
                 return 0;
-            } else if (msg == WM_KEYDOWN && wparam == VK_OEM_COMMA && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-                switch_view(view_ == ViewMode::Settings ? ViewMode::Dashboard : ViewMode::Settings);
-                return 0;
+            } else if (msg == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                if (wparam == VK_OEM_COMMA) {
+                    switch_view(view_ == ViewMode::Settings ? ViewMode::Dashboard : ViewMode::Settings);
+                    return 0;
+                } else if (wparam == '1') {
+                    start_clean_async(make_safe_options(), L"Safe Clean", ControlId::BtnSafeClean);
+                    return 0;
+                } else if (wparam == '2') {
+                    start_clean_async(config_.deep_clean, L"Deep Clean", ControlId::BtnDeepClean);
+                    return 0;
+                }
             }
             break;
 
@@ -2579,9 +2724,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_SETCURSOR:
             if (LOWORD(lparam) == HTCLIENT) {
                 POINT pt{};
-                if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt) && hit_test(pt) != ControlId::None) {
-                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                    return TRUE;
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                    const ControlId hit = hit_test(pt);
+                    const bool disabled_clean =
+                        clean_busy_ && (hit == ControlId::BtnSafeClean || hit == ControlId::BtnDeepClean);
+                    if (hit != ControlId::None && !disabled_clean) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
                 }
             }
             break;
@@ -2674,6 +2824,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_NCLBUTTONDBLCLK:
             return 0;
+
+        case WM_SYSCOMMAND:
+            if ((wparam & 0xFFF0u) == SC_MAXIMIZE) {
+                return 0;
+            }
+            break;
+
+        case WM_DISPLAYCHANGE:
+            clamp_window_to_monitor();
+            break;
 
         case WM_SIZE:
             if (wparam != SIZE_MINIMIZED) {
