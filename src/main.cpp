@@ -118,18 +118,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     ScopedHandle single_instance(CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex"));
     DWORD mutex_err = GetLastError();
-    if (single_instance && mutex_err == ERROR_ALREADY_EXISTS && cleanup_pid != 0) {
+    auto is_duplicate_instance = [&]() noexcept {
+        return (single_instance && mutex_err == ERROR_ALREADY_EXISTS) ||
+               (!single_instance && mutex_err == ERROR_ACCESS_DENIED);
+    };
+    if (is_duplicate_instance() && cleanup_pid != 0) {
         for (int attempt = 0; attempt < 25; ++attempt) {
             single_instance.reset();
             Sleep(100);
             single_instance.reset(CreateMutexW(nullptr, TRUE, L"Local\\RamBai_SingleInstance_Mutex"));
             mutex_err = GetLastError();
-            if (single_instance && mutex_err != ERROR_ALREADY_EXISTS) {
+            if (!is_duplicate_instance()) {
                 break;
             }
         }
     }
-    if (single_instance && mutex_err == ERROR_ALREADY_EXISTS) {
+    if (is_duplicate_instance()) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
             ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(existing);

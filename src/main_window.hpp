@@ -39,6 +39,7 @@ private:
     enum class ControlId : int {
         None = 0,
         BtnLogoAbout,
+        BtnSnowToggle,
         BtnSettingsToggle,
         BtnMinimize,
         BtnClose,
@@ -94,7 +95,8 @@ private:
         None = 0,
         SafeClean,
         DeepClean,
-        SettingsGear
+        SettingsGear,
+        Snowflake
     };
 
     struct UiItem {
@@ -146,6 +148,19 @@ private:
         }
     };
 
+    struct Snowflake {
+        float x = 0.0f;
+        float y = 0.0f;
+        float radius = 1.5f;
+        float speed_y = 0.07f;
+        float drift_amp = 0.014f;
+        float drift_phase = 0.0f;
+        float drift_freq = 1.2f;
+        float alpha = 0.35f;
+    };
+
+    static constexpr size_t kSnowflakeCount = 28;
+
     struct UpdateBridge {
         std::mutex mu;
         HWND hwnd = nullptr;
@@ -160,6 +175,7 @@ private:
     void ensure_backbuffer(HDC ref_dc, int w, int h);
     void release_backbuffer() noexcept;
     void apply_dark_mica_chrome();
+    void update_dwm_border_color() noexcept;
     void update_window_region(int w, int h);
     void clamp_window_to_monitor();
     void refresh_accent_color() noexcept;
@@ -176,8 +192,12 @@ private:
     bool evaluate_auto_clean();
     [[nodiscard]] D2D1_COLOR_F target_state_color() const noexcept;
     void compute_memory_ratios(float& active_out, float& mod_out, float& standby_out) const noexcept;
+    void init_snowflakes() noexcept;
+    void step_snowflakes(float dt) noexcept;
+    void paint_snow(ID2D1RenderTarget* rt, int w, int h);
+    void save_all_config() const;
     void sync_animation_targets(bool snap_immediately);
-    void ensure_anim_timer();
+    void ensure_anim_timer(UINT interval_ms = 10);
     void stop_anim_timer() noexcept;
     void step_animations();
     [[nodiscard]] static size_t ctrl_idx(ControlId id) noexcept {
@@ -280,7 +300,12 @@ private:
     int header_brand_right_ = 0;
 
     bool anim_timer_active_ = false;
+    UINT anim_timer_interval_ = 0;
     bool anim_initialized_ = false;
+    bool snow_theme_ = true;
+    bool fullscreen_active_ = false;
+    bool was_minimized_ = false;
+    std::array<Snowflake, kSnowflakeCount> snowflakes_{};
     LARGE_INTEGER qpc_freq_{};
     LARGE_INTEGER last_anim_qpc_{};
     float anim_load_percent_ = 0.0f;
