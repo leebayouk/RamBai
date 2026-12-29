@@ -1,6 +1,7 @@
 #include "startup_task.hpp"
 
 #include <windows.h>
+#include <objbase.h>
 #include <oleauto.h>
 #include <taskschd.h>
 #include <wrl/client.h>
@@ -36,13 +37,67 @@ private:
     BSTR bstr_ = nullptr;
 };
 
-HRESULT connect_root_folder(ComPtr<ITaskService>& service, ComPtr<ITaskFolder>& root_folder) noexcept {
+class ScopedComFallback {
+public:
+    ScopedComFallback() noexcept = default;
+    ~ScopedComFallback() noexcept {
+        if (owned_) {
+            CoUninitialize();
+        }
+    }
+    ScopedComFallback(const ScopedComFallback&) = delete;
+    ScopedComFallback& operator=(const ScopedComFallback&) = delete;
+
+    bool init() noexcept {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(hr)) {
+            owned_ = true;
+            return true;
+        }
+        return hr == RPC_E_CHANGED_MODE;
+    }
+
+private:
+    bool owned_ = false;
+};
+
+std::wstring get_executable_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size()) {
+            buf.resize(len);
+            return buf;
+        }
+        if (buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+HRESULT connect_root_folder(
+    ScopedComFallback& com_guard,
+    ComPtr<ITaskService>& service,
+    ComPtr<ITaskFolder>& root_folder
+) noexcept {
     HRESULT hr = CoCreateInstance(
         CLSID_TaskScheduler,
         nullptr,
         CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&service)
     );
+    if (hr == CO_E_NOTINITIALIZED && com_guard.init()) {
+        hr = CoCreateInstance(
+            CLSID_TaskScheduler,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&service)
+        );
+    }
     if (FAILED(hr)) {
         return hr;
     }
@@ -70,9 +125,10 @@ void set_error(std::wstring* out, const wchar_t* context, HRESULT hr) {
 }  // namespace
 
 bool is_startup_task_enabled() noexcept {
+    ScopedComFallback com_guard;
     ComPtr<ITaskService> service;
     ComPtr<ITaskFolder> root_folder;
-    if (FAILED(connect_root_folder(service, root_folder))) {
+    if (FAILED(connect_root_folder(com_guard, service, root_folder))) {
         return false;
     }
 
@@ -94,9 +150,10 @@ bool is_startup_task_enabled() noexcept {
 }
 
 bool set_startup_task_enabled(bool enable, std::wstring* error_out) {
+    ScopedComFallback com_guard;
     ComPtr<ITaskService> service;
     ComPtr<ITaskFolder> root_folder;
-    HRESULT hr = connect_root_folder(service, root_folder);
+    HRESULT hr = connect_root_folder(com_guard, service, root_folder);
     if (FAILED(hr)) {
         set_error(error_out, L"Could not connect to Windows Task Scheduler", hr);
         return false;
@@ -117,14 +174,13 @@ bool set_startup_task_enabled(bool enable, std::wstring* error_out) {
         return false;
     }
 
-    wchar_t exe_buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    const std::wstring exe_str = get_executable_path();
+    if (exe_str.empty()) {
         set_error(error_out, L"Could not resolve RamBai executable path", HRESULT_FROM_WIN32(GetLastError()));
         return false;
     }
 
-    const std::filesystem::path exe_path(exe_buf);
+    const std::filesystem::path exe_path(exe_str);
     const std::wstring exe_dir = exe_path.parent_path().wstring();
 
     ComPtr<ITaskDefinition> task_def;
@@ -152,8 +208,11 @@ bool set_startup_task_enabled(bool enable, std::wstring* error_out) {
         set_error(error_out, L"Could not configure task privileges", hr);
         return false;
     }
-    principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
-    principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+    if (FAILED(hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN)) ||
+        FAILED(hr = principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST))) {
+        set_error(error_out, L"Could not set elevated startup privileges", hr);
+        return false;
+    }
 
     ComPtr<ITaskSettings> settings;
     if (SUCCEEDED(task_def->get_Settings(&settings)) && settings) {
@@ -219,9 +278,12 @@ bool set_startup_task_enabled(bool enable, std::wstring* error_out) {
         set_error(error_out, L"Out of memory", E_OUTOFMEMORY);
         return false;
     }
-    exec_action->put_Path(b_path.get());
-    exec_action->put_Arguments(b_args.get());
-    exec_action->put_WorkingDirectory(b_dir.get());
+    if (FAILED(hr = exec_action->put_Path(b_path.get())) ||
+        FAILED(hr = exec_action->put_Arguments(b_args.get())) ||
+        FAILED(hr = exec_action->put_WorkingDirectory(b_dir.get()))) {
+        set_error(error_out, L"Could not set startup executable path", hr);
+        return false;
+    }
 
     VARIANT empty{};
     VariantInit(&empty);

@@ -6,6 +6,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <shellapi.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include <string>
@@ -28,6 +29,8 @@ enum TrayCommand : UINT {
 
 class TrayIcon {
 public:
+    ~TrayIcon() noexcept { destroy(); }
+
     bool create(
         HWND owner,
         ID2D1Factory* d2d_factory,
@@ -48,8 +51,12 @@ public:
     ) const;
 
 private:
-    HICON render_percent_icon(uint32_t percent, uint32_t critical_threshold) const;
+    bool ensure_render_surface(int dim);
+    void release_render_surface() noexcept;
+    HICON render_percent_icon(uint32_t percent, uint32_t critical_threshold);
+    [[nodiscard]] int query_icon_dim() const noexcept;
 
+    HWND owner_ = nullptr;
     ID2D1Factory* d2d_factory_ = nullptr;
     IDWriteFactory* dwrite_factory_ = nullptr;
     NOTIFYICONDATAW nid_{};
@@ -57,6 +64,20 @@ private:
     uint32_t last_percent_ = 999;
     uint32_t last_threshold_ = 85;
     bool added_ = false;
+
+    int surface_dim_ = 0;
+    HDC mem_dc_ = nullptr;
+    HBITMAP color_bmp_ = nullptr;
+    HBITMAP mask_bmp_ = nullptr;
+    void* color_bits_ = nullptr;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> rt_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> shadow_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> text_brush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_ok_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_warn_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> grad_crit_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_single_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_double_;
 };
 
 }  // namespace rambai

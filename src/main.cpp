@@ -70,6 +70,7 @@ int run_cli_mode(rambai::MemoryEngine& engine, const rambai::AppConfig& cfg, std
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     DWORD cleanup_pid = 0;

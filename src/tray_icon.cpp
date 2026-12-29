@@ -1,7 +1,5 @@
 #include "tray_icon.hpp"
 
-#include <wrl/client.h>
-
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
@@ -12,12 +10,135 @@ namespace rambai {
 
 using Microsoft::WRL::ComPtr;
 
-HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshold) const {
-    const int size = GetSystemMetrics(SM_CXSMICON);
-    const int dim = (size >= 16 && size <= 64) ? size : 16;
+namespace {
+
+HICON make_fallback_icon() noexcept {
+    HICON shared = LoadIconW(nullptr, IDI_APPLICATION);
+    return shared ? CopyIcon(shared) : nullptr;
+}
+
+ComPtr<ID2D1LinearGradientBrush> make_vertical_gradient(
+    ID2D1RenderTarget* rt,
+    float fdim,
+    D2D1_COLOR_F top_col,
+    D2D1_COLOR_F bot_col
+) {
+    const D2D1_GRADIENT_STOP stops[2] = {{0.0f, top_col}, {1.0f, bot_col}};
+    ComPtr<ID2D1GradientStopCollection> coll;
+    ComPtr<ID2D1LinearGradientBrush> brush;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &coll))) {
+        rt->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, fdim)),
+            coll.Get(),
+            &brush
+        );
+    }
+    return brush;
+}
+
+ComPtr<IDWriteTextFormat> calibrate_tray_format(
+    IDWriteFactory* dwrite,
+    float fdim,
+    const wchar_t* sample,
+    float start_ratio
+) {
+    float px = fdim * start_ratio;
+    ComPtr<IDWriteTextFormat> best_fmt;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        ComPtr<IDWriteTextFormat> fmt;
+        if (FAILED(dwrite->CreateTextFormat(
+                L"Segoe UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_CONDENSED,
+                px,
+                L"en-us",
+                &fmt
+            ))) {
+            break;
+        }
+        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        best_fmt = fmt;
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dwrite->CreateTextLayout(
+                sample,
+                static_cast<UINT32>(std::wcslen(sample)),
+                fmt.Get(),
+                fdim + 4.0f,
+                fdim + 2.0f,
+                &layout
+            ))) {
+            break;
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(layout->GetMetrics(&metrics)) &&
+            metrics.widthIncludingTrailingWhitespace <= fdim - 0.5f) {
+            break;
+        }
+        px -= std::max(0.5f, fdim * 0.04f);
+    }
+    return best_fmt;
+}
+
+}  // namespace
+
+int TrayIcon::query_icon_dim() const noexcept {
+    int size = 0;
+    if (owner_) {
+        const UINT dpi = GetDpiForWindow(owner_);
+        if (dpi != 0) {
+            size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        }
+    }
+    if (size <= 0) {
+        size = GetSystemMetrics(SM_CXSMICON);
+    }
+    return (size >= 16 && size <= 64) ? size : 16;
+}
+
+void TrayIcon::release_render_surface() noexcept {
+    fmt_double_.Reset();
+    fmt_single_.Reset();
+    grad_crit_.Reset();
+    grad_warn_.Reset();
+    grad_ok_.Reset();
+    text_brush_.Reset();
+    shadow_brush_.Reset();
+    rt_.Reset();
+    if (color_bmp_) {
+        DeleteObject(color_bmp_);
+        color_bmp_ = nullptr;
+    }
+    if (mask_bmp_) {
+        DeleteObject(mask_bmp_);
+        mask_bmp_ = nullptr;
+    }
+    if (mem_dc_) {
+        DeleteDC(mem_dc_);
+        mem_dc_ = nullptr;
+    }
+    color_bits_ = nullptr;
+    surface_dim_ = 0;
+}
+
+bool TrayIcon::ensure_render_surface(int dim) {
+    if (surface_dim_ == dim && mem_dc_ && color_bmp_ && mask_bmp_ && color_bits_ &&
+        rt_ && shadow_brush_ && text_brush_ && grad_ok_ && grad_warn_ && grad_crit_ &&
+        fmt_single_ && fmt_double_) {
+        return true;
+    }
+    release_render_surface();
+
+    if (!d2d_factory_ || !dwrite_factory_) {
+        return false;
+    }
 
     HDC screen_dc = GetDC(nullptr);
-    gdi::MemDC mem_dc(screen_dc);
+    mem_dc_ = CreateCompatibleDC(screen_dc);
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -27,22 +148,17 @@ HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshol
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    void* bits = nullptr;
-    gdi::UniqueBitmap color_bmp(
-        CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0)
-    );
+    color_bmp_ = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &color_bits_, nullptr, 0);
     ReleaseDC(nullptr, screen_dc);
 
     const size_t mask_stride = static_cast<size_t>(((dim + 15) / 16) * 2);
     std::vector<BYTE> mask_bytes(mask_stride * static_cast<size_t>(dim), 0);
-    gdi::UniqueBitmap mask_bmp(CreateBitmap(dim, dim, 1, 1, mask_bytes.data()));
+    mask_bmp_ = CreateBitmap(dim, dim, 1, 1, mask_bytes.data());
 
-    if (!mem_dc || !color_bmp || !mask_bmp || !bits || !d2d_factory_ || !dwrite_factory_) {
-        return LoadIconW(nullptr, IDI_APPLICATION);
+    if (!mem_dc_ || !color_bmp_ || !mask_bmp_ || !color_bits_) {
+        release_render_surface();
+        return false;
     }
-
-    std::memset(bits, 0, static_cast<size_t>(dim) * static_cast<size_t>(dim) * 4u);
-    HGDIOBJ old_bmp = SelectObject(mem_dc.get(), color_bmp.get());
 
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -52,123 +168,114 @@ HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshol
         D2D1_RENDER_TARGET_USAGE_NONE,
         D2D1_FEATURE_LEVEL_DEFAULT
     );
+    if (FAILED(d2d_factory_->CreateDCRenderTarget(&props, &rt_)) || !rt_) {
+        release_render_surface();
+        return false;
+    }
 
-    ComPtr<ID2D1DCRenderTarget> rt;
-    if (SUCCEEDED(d2d_factory_->CreateDCRenderTarget(&props, &rt))) {
-        const RECT bind_rc{0, 0, dim, dim};
-        if (SUCCEEDED(rt->BindDC(mem_dc.get(), &bind_rc))) {
-            ComPtr<IDWriteRenderingParams> base_params;
-            if (SUCCEEDED(dwrite_factory_->CreateRenderingParams(&base_params))) {
-                ComPtr<IDWriteRenderingParams> crisp_params;
-                if (SUCCEEDED(dwrite_factory_->CreateCustomRenderingParams(
-                        base_params->GetGamma(),
-                        1.0f,
-                        base_params->GetClearTypeLevel(),
-                        base_params->GetPixelGeometry(),
-                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                        &crisp_params
-                    ))) {
-                    rt->SetTextRenderingParams(crisp_params.Get());
-                }
-            }
-            rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    ComPtr<IDWriteRenderingParams> base_params;
+    if (SUCCEEDED(dwrite_factory_->CreateRenderingParams(&base_params))) {
+        ComPtr<IDWriteRenderingParams> crisp_params;
+        if (SUCCEEDED(dwrite_factory_->CreateCustomRenderingParams(
+                base_params->GetGamma(),
+                1.0f,
+                base_params->GetClearTypeLevel(),
+                base_params->GetPixelGeometry(),
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                &crisp_params
+            ))) {
+            rt_->SetTextRenderingParams(crisp_params.Get());
+        }
+    }
+    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            rt->BeginDraw();
-            rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    const float fdim = static_cast<float>(dim);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f), &shadow_brush_);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &text_brush_);
+    grad_ok_ = make_vertical_gradient(
+        rt_.Get(),
+        fdim,
+        D2D1::ColorF(28.0f / 255.0f, 162.0f / 255.0f, 104.0f / 255.0f, 1.0f),
+        D2D1::ColorF(18.0f / 255.0f, 114.0f / 255.0f, 74.0f / 255.0f, 1.0f)
+    );
+    grad_warn_ = make_vertical_gradient(
+        rt_.Get(),
+        fdim,
+        D2D1::ColorF(228.0f / 255.0f, 158.0f / 255.0f, 36.0f / 255.0f, 1.0f),
+        D2D1::ColorF(176.0f / 255.0f, 112.0f / 255.0f, 18.0f / 255.0f, 1.0f)
+    );
+    grad_crit_ = make_vertical_gradient(
+        rt_.Get(),
+        fdim,
+        D2D1::ColorF(228.0f / 255.0f, 68.0f / 255.0f, 72.0f / 255.0f, 1.0f),
+        D2D1::ColorF(170.0f / 255.0f, 38.0f / 255.0f, 44.0f / 255.0f, 1.0f)
+    );
 
-            const uint32_t crit = std::clamp<uint32_t>(critical_threshold, 50, 99);
-            const uint32_t warn = (crit > 15) ? (crit - 15) : 35;
+    fmt_single_ = calibrate_tray_format(dwrite_factory_, fdim, L"8", 0.88f);
+    fmt_double_ = calibrate_tray_format(dwrite_factory_, fdim, L"88", 0.78f);
 
-            D2D1_COLOR_F top_col = D2D1::ColorF(28.0f / 255.0f, 162.0f / 255.0f, 104.0f / 255.0f, 1.0f);
-            D2D1_COLOR_F bot_col = D2D1::ColorF(18.0f / 255.0f, 114.0f / 255.0f, 74.0f / 255.0f, 1.0f);
-            if (percent >= crit) {
-                top_col = D2D1::ColorF(228.0f / 255.0f, 68.0f / 255.0f, 72.0f / 255.0f, 1.0f);
-                bot_col = D2D1::ColorF(170.0f / 255.0f, 38.0f / 255.0f, 44.0f / 255.0f, 1.0f);
-            } else if (percent >= warn) {
-                top_col = D2D1::ColorF(228.0f / 255.0f, 158.0f / 255.0f, 36.0f / 255.0f, 1.0f);
-                bot_col = D2D1::ColorF(176.0f / 255.0f, 112.0f / 255.0f, 18.0f / 255.0f, 1.0f);
-            }
+    if (!shadow_brush_ || !text_brush_ || !grad_ok_ || !grad_warn_ || !grad_crit_ ||
+        !fmt_single_ || !fmt_double_) {
+        release_render_surface();
+        return false;
+    }
 
-            const float fdim = static_cast<float>(dim);
-            const D2D1_GRADIENT_STOP stops[2] = {{0.0f, top_col}, {1.0f, bot_col}};
-            ComPtr<ID2D1GradientStopCollection> stop_coll;
-            ComPtr<ID2D1LinearGradientBrush> bg_brush;
-            if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stop_coll)) &&
-                SUCCEEDED(rt->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, fdim)),
-                    stop_coll.Get(),
-                    &bg_brush
-                ))) {
-                const float r = fdim * 0.22f;
-                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, fdim, fdim), r, r), bg_brush.Get());
-            }
+    surface_dim_ = dim;
+    return true;
+}
 
-            const uint32_t clamped = std::min<uint32_t>(percent, 99);
-            const std::wstring text = std::format(L"{}", clamped);
+HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshold) {
+    const int dim = query_icon_dim();
+    if (!ensure_render_surface(dim)) {
+        return make_fallback_icon();
+    }
 
-            float px = fdim * (clamped < 10 ? 0.88f : 0.78f);
-            ComPtr<IDWriteTextLayout> best_layout;
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                ComPtr<IDWriteTextFormat> fmt;
-                if (FAILED(dwrite_factory_->CreateTextFormat(
-                        L"Segoe UI",
-                        nullptr,
-                        DWRITE_FONT_WEIGHT_BOLD,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_CONDENSED,
-                        px,
-                        L"en-us",
-                        &fmt
-                    ))) {
-                    break;
-                }
-                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    std::memset(color_bits_, 0, static_cast<size_t>(dim) * static_cast<size_t>(dim) * 4u);
+    HGDIOBJ old_bmp = SelectObject(mem_dc_, color_bmp_);
 
-                ComPtr<IDWriteTextLayout> layout;
-                if (FAILED(dwrite_factory_->CreateTextLayout(
-                        text.c_str(),
-                        static_cast<UINT32>(text.size()),
-                        fmt.Get(),
-                        fdim + 4.0f,
-                        fdim + 2.0f,
-                        &layout
-                    ))) {
-                    break;
-                }
+    const RECT bind_rc{0, 0, dim, dim};
+    if (SUCCEEDED(rt_->BindDC(mem_dc_, &bind_rc))) {
+        rt_->BeginDraw();
+        rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-                DWRITE_TEXT_METRICS metrics{};
-                layout->GetMetrics(&metrics);
-                best_layout = layout;
-                if (metrics.widthIncludingTrailingWhitespace <= fdim - 0.5f) {
-                    break;
-                }
-                px -= std::max(0.5f, fdim * 0.04f);
-            }
+        const uint32_t crit = std::clamp<uint32_t>(critical_threshold, 50, 99);
+        const uint32_t warn = (crit > 15) ? (crit - 15) : 35;
 
-            if (best_layout) {
-                ComPtr<ID2D1SolidColorBrush> shadow_brush;
-                ComPtr<ID2D1SolidColorBrush> text_brush;
-                rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f), &shadow_brush);
-                rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &text_brush);
-                if (shadow_brush && text_brush) {
-                    rt->DrawTextLayout(D2D1::Point2F(-2.0f, 0.0f), best_layout.Get(), shadow_brush.Get());
-                    rt->DrawTextLayout(D2D1::Point2F(-2.0f, -1.0f), best_layout.Get(), text_brush.Get());
-                }
-            }
+        ID2D1LinearGradientBrush* bg = grad_ok_.Get();
+        if (percent >= crit) {
+            bg = grad_crit_.Get();
+        } else if (percent >= warn) {
+            bg = grad_warn_.Get();
+        }
 
-            rt->EndDraw();
+        const float fdim = static_cast<float>(dim);
+        const float r = fdim * 0.22f;
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, fdim, fdim), r, r), bg);
+
+        const uint32_t clamped = std::min<uint32_t>(percent, 99);
+        const std::wstring text = std::format(L"{}", clamped);
+        IDWriteTextFormat* fmt = (clamped < 10) ? fmt_single_.Get() : fmt_double_.Get();
+
+        const D2D1_RECT_F shadow_rc = D2D1::RectF(-2.0f, 0.0f, fdim + 2.0f, fdim + 2.0f);
+        const D2D1_RECT_F text_rc = D2D1::RectF(-2.0f, -1.0f, fdim + 2.0f, fdim + 1.0f);
+        rt_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, shadow_rc, shadow_brush_.Get());
+        rt_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, text_rc, text_brush_.Get());
+
+        if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+            SelectObject(mem_dc_, old_bmp);
+            release_render_surface();
+            return make_fallback_icon();
         }
     }
 
-    SelectObject(mem_dc.get(), old_bmp);
+    SelectObject(mem_dc_, old_bmp);
 
     ICONINFO ii{};
     ii.fIcon = TRUE;
-    ii.hbmColor = color_bmp.get();
-    ii.hbmMask = mask_bmp.get();
-    return CreateIconIndirect(&ii);
+    ii.hbmColor = color_bmp_;
+    ii.hbmMask = mask_bmp_;
+    HICON icon = CreateIconIndirect(&ii);
+    return icon ? icon : make_fallback_icon();
 }
 
 bool TrayIcon::create(
@@ -180,6 +287,7 @@ bool TrayIcon::create(
     const std::wstring& tooltip
 ) {
     destroy();
+    owner_ = owner;
     d2d_factory_ = d2d_factory;
     dwrite_factory_ = dwrite_factory;
 
@@ -208,6 +316,8 @@ void TrayIcon::destroy() noexcept {
         added_ = false;
     }
     current_icon_.reset();
+    release_render_surface();
+    owner_ = nullptr;
     last_percent_ = 999;
     last_threshold_ = 85;
 }
@@ -279,7 +389,7 @@ void TrayIcon::show_context_menu(
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(owner);
-    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, owner, nullptr);
+    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr);
     PostMessageW(owner, WM_NULL, 0, 0);
     DestroyMenu(menu);
 }

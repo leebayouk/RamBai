@@ -55,6 +55,7 @@ void enumerate_pids_into(std::vector<DWORD>& pids) {
     if (pids.size() < 1024) {
         pids.resize(1024);
     }
+    size_t last_count = 0;
     for (int attempt = 0; attempt < 5; ++attempt) {
         DWORD needed = 0;
         if (!EnumProcesses(pids.data(), static_cast<DWORD>(pids.size() * sizeof(DWORD)), &needed)) {
@@ -62,18 +63,16 @@ void enumerate_pids_into(std::vector<DWORD>& pids) {
             return;
         }
         const size_t count = static_cast<size_t>(needed) / sizeof(DWORD);
+        last_count = count;
         if (count < pids.size()) {
             pids.resize(count);
             return;
         }
-        pids.resize(pids.size() * 2);
+        if (attempt < 4) {
+            pids.resize(pids.size() * 2);
+        }
     }
-}
-
-std::vector<DWORD> enumerate_pids() {
-    std::vector<DWORD> pids;
-    enumerate_pids_into(pids);
-    return pids;
+    pids.resize(last_count);
 }
 
 std::wstring query_process_basename(HANDLE proc) {
@@ -183,6 +182,16 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
     if (!api_.set_sys_info) {
         return report;
     }
+    const bool any_step =
+        options.working_sets ||
+        options.system_file_cache ||
+        options.modified_list ||
+        options.standby_list ||
+        options.combine_pages ||
+        options.registry_cache;
+    if (!any_step) {
+        return report;
+    }
 
     const auto before = query_snapshot();
     const auto t0 = std::chrono::steady_clock::now();
@@ -282,9 +291,11 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         } else {
             ws_filtered = true;
             const DWORD self_pid = GetCurrentProcessId();
-            const auto pids = enumerate_pids();
+            thread_local std::vector<DWORD> pids;
+            enumerate_pids_into(pids);
             const size_t total_pids = pids.size();
 
+            constexpr size_t kChunkSize = 8;
             std::atomic<size_t> next_idx{0};
             std::atomic<size_t> trimmed{0};
             std::atomic<size_t> skipped{0};
@@ -293,58 +304,70 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
                 wchar_t path_buf[MAX_PATH * 2]{};
                 std::wstring lower_name;
                 lower_name.reserve(64);
+                size_t local_trimmed = 0;
+                size_t local_skipped = 0;
 
                 for (;;) {
-                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= total_pids) {
+                    const size_t start = next_idx.fetch_add(kChunkSize, std::memory_order_relaxed);
+                    if (start >= total_pids) {
                         break;
                     }
-                    const DWORD pid = pids[idx];
-                    if (pid == 0 || pid == 4 || pid == self_pid) {
-                        continue;
+                    const size_t end = std::min(start + kChunkSize, total_pids);
+                    for (size_t idx = start; idx < end; ++idx) {
+                        const DWORD pid = pids[idx];
+                        if (pid == 0 || pid == 4 || pid == self_pid) {
+                            continue;
+                        }
+                        UniqueHandle proc(
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid)
+                        );
+                        if (!proc) {
+                            continue;
+                        }
+                        DWORD len = static_cast<DWORD>(std::size(path_buf));
+                        if (!QueryFullProcessImageNameW(proc.get(), 0, path_buf, &len) || len == 0) {
+                            continue;
+                        }
+                        std::wstring_view name(path_buf, len);
+                        const size_t sep = name.find_last_of(L"\\/");
+                        if (sep != std::wstring_view::npos && sep + 1 < name.size()) {
+                            name.remove_prefix(sep + 1);
+                        }
+                        lower_name.clear();
+                        for (wchar_t ch : name) {
+                            lower_name.push_back(static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch))));
+                        }
+                        if (excluded.contains(lower_name)) {
+                            ++local_skipped;
+                            continue;
+                        }
+                        if (EmptyWorkingSet(proc.get())) {
+                            ++local_trimmed;
+                        }
                     }
-                    UniqueHandle proc(
-                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid)
-                    );
-                    if (!proc) {
-                        continue;
-                    }
-                    DWORD len = static_cast<DWORD>(std::size(path_buf));
-                    if (!QueryFullProcessImageNameW(proc.get(), 0, path_buf, &len) || len == 0) {
-                        continue;
-                    }
-                    std::wstring_view name(path_buf, len);
-                    const size_t sep = name.find_last_of(L"\\/");
-                    if (sep != std::wstring_view::npos && sep + 1 < name.size()) {
-                        name.remove_prefix(sep + 1);
-                    }
-                    lower_name.clear();
-                    for (wchar_t ch : name) {
-                        lower_name.push_back(static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch))));
-                    }
-                    if (excluded.contains(lower_name)) {
-                        skipped.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
-                    if (EmptyWorkingSet(proc.get())) {
-                        trimmed.fetch_add(1, std::memory_order_relaxed);
-                    }
+                }
+                if (local_trimmed > 0) {
+                    trimmed.fetch_add(local_trimmed, std::memory_order_relaxed);
+                }
+                if (local_skipped > 0) {
+                    skipped.fetch_add(local_skipped, std::memory_order_relaxed);
                 }
             };
 
             const unsigned int hw = std::thread::hardware_concurrency();
             const size_t worker_count = (total_pids < 16)
                 ? 1
-                : std::min<size_t>(total_pids, std::clamp<size_t>(hw ? hw : 4, 2, 8));
+                : std::min<size_t>(total_pids / kChunkSize + 1, std::clamp<size_t>(hw ? hw : 4, 2, 8));
 
             if (worker_count <= 1) {
                 trim_worker();
             } else {
                 std::vector<std::jthread> workers;
-                workers.reserve(worker_count);
-                for (size_t i = 0; i < worker_count; ++i) {
+                workers.reserve(worker_count - 1);
+                for (size_t i = 1; i < worker_count; ++i) {
                     workers.emplace_back(trim_worker);
                 }
+                trim_worker();
             }
 
             report.processes_skipped +=

@@ -48,6 +48,48 @@ private:
     HINTERNET h_ = nullptr;
 };
 
+std::wstring get_executable_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size()) {
+            buf.resize(len);
+            return buf;
+        }
+        if (buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool move_file_with_retry(const std::wstring& src, const std::wstring& dst, int attempts = 8, DWORD delay_ms = 120) noexcept {
+    for (int i = 0; i < attempts; ++i) {
+        if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_LOCK_VIOLATION) {
+            return false;
+        }
+        Sleep(delay_ms);
+    }
+    return false;
+}
+
+bool delete_file_with_retry(const std::wstring& path, int attempts = 8, DWORD delay_ms = 100) noexcept {
+    for (int i = 0; i < attempts; ++i) {
+        if (DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return true;
+        }
+        Sleep(delay_ms);
+    }
+    return false;
+}
+
 std::wstring utf8_to_wide(std::string_view s) {
     if (s.empty()) {
         return {};
@@ -259,7 +301,7 @@ bool http_get_bytes(
         return false;
     }
 
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(
         request.get(),
         WINHTTP_OPTION_REDIRECT_POLICY,
@@ -297,6 +339,24 @@ bool http_get_bytes(
         return false;
     }
 
+    DWORD content_len = 0;
+    DWORD cl_size = sizeof(content_len);
+    if (WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &content_len,
+            &cl_size,
+            WINHTTP_NO_HEADER_INDEX
+        ) &&
+        content_len > 0) {
+        if (content_len > max_bytes) {
+            out_error = L"Payload exceeded size limit";
+            return false;
+        }
+        out_body.reserve(content_len);
+    }
+
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(request.get(), &avail)) {
@@ -318,6 +378,9 @@ bool http_get_bytes(
             return false;
         }
         out_body.resize(offset + read);
+        if (read == 0) {
+            break;
+        }
     }
 
     return true;
@@ -400,18 +463,29 @@ std::optional<std::string> find_expected_sha256(std::string_view sums_text, std:
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
             line.remove_suffix(1);
         }
-        if (line.size() < 66) {
+        if (line.size() < 65 + filename_lower.size()) {
             continue;
         }
         const std::string low = ascii_lower(line);
-        if (low.ends_with(filename_lower)) {
-            std::string hash = low.substr(0, 64);
-            const bool hex_ok = std::all_of(hash.begin(), hash.end(), [](unsigned char c) {
-                return std::isxdigit(c) != 0;
-            });
-            if (hex_ok) {
-                return hash;
+        if (low[64] != ' ' && low[64] != '\t') {
+            continue;
+        }
+        if (!low.ends_with(filename_lower)) {
+            continue;
+        }
+        const size_t name_start = low.size() - filename_lower.size();
+        if (name_start > 64) {
+            const char prev = low[name_start - 1];
+            if (prev != ' ' && prev != '\t' && prev != '*' && prev != '/' && prev != '\\') {
+                continue;
             }
+        }
+        std::string hash = low.substr(0, 64);
+        const bool hex_ok = std::all_of(hash.begin(), hash.end(), [](unsigned char c) {
+            return std::isxdigit(c) != 0;
+        });
+        if (hex_ok) {
+            return hash;
         }
     }
     return std::nullopt;
@@ -497,14 +571,12 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
         }
     }
 
-    wchar_t cur_exe_buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, cur_exe_buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    const std::wstring cur_exe = get_executable_path();
+    if (cur_exe.empty()) {
         res.message = L"Cannot resolve executable path";
         return res;
     }
 
-    const std::wstring cur_exe(cur_exe_buf, len);
     const std::wstring new_exe = cur_exe + L".new";
     const std::wstring old_exe = cur_exe + L".old";
 
@@ -515,46 +587,65 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
             return res;
         }
         out.write(exe_bytes.data(), static_cast<std::streamsize>(exe_bytes.size()));
-        if (!out) {
+        out.flush();
+        if (!out.good()) {
             res.message = L"Disk write error";
             return res;
         }
     }
 
-    DeleteFileW(old_exe.c_str());
-    if (!MoveFileExW(cur_exe.c_str(), old_exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    delete_file_with_retry(old_exe, 5, 80);
+    if (!move_file_with_retry(cur_exe, old_exe)) {
+        const DWORD move_err = GetLastError();
         DeleteFileW(new_exe.c_str());
-        res.message = L"Cannot stage current executable";
+        res.message = std::format(L"Cannot stage current executable (err {})", move_err);
         return res;
     }
 
-    if (!MoveFileExW(new_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MoveFileExW(old_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!move_file_with_retry(new_exe, cur_exe)) {
+        const DWORD move_err = GetLastError();
+        move_file_with_retry(old_exe, cur_exe);
         DeleteFileW(new_exe.c_str());
-        res.message = L"Cannot replace executable";
+        res.message = std::format(L"Cannot replace executable (err {})", move_err);
         return res;
     }
 
-    std::wstring cmd = std::format(L"\"{}\" --cleanup-old {}", cur_exe, GetCurrentProcessId());
+    const std::wstring cmd_template = std::format(L"\"{}\" --cleanup-old {}", cur_exe, GetCurrentProcessId());
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(
-            cur_exe.c_str(),
-            cmd.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            0,
-            nullptr,
-            nullptr,
-            &si,
-            &pi
-        )) {
-        MoveFileExW(cur_exe.c_str(), new_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
-        MoveFileExW(old_exe.c_str(), cur_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    bool launched = false;
+    DWORD launch_err = 0;
+
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        std::wstring cmd = cmd_template;
+        if (CreateProcessW(
+                cur_exe.c_str(),
+                cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                0,
+                nullptr,
+                nullptr,
+                &si,
+                &pi
+            )) {
+            launched = true;
+            break;
+        }
+        launch_err = GetLastError();
+        if (launch_err != ERROR_SHARING_VIOLATION && launch_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(150);
+    }
+
+    if (!launched) {
+        move_file_with_retry(cur_exe, new_exe);
+        move_file_with_retry(old_exe, cur_exe);
         DeleteFileW(new_exe.c_str());
-        res.message = L"Failed to launch updated RamBai";
+        res.message = std::format(L"Failed to launch updated RamBai (err {})", launch_err);
         return res;
     }
 
@@ -566,30 +657,23 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
 }
 
 void cleanup_stale_update_files(DWORD previous_pid) noexcept {
-    if (previous_pid != 0) {
+    if (previous_pid != 0 && previous_pid != GetCurrentProcessId()) {
         if (HANDLE prev = OpenProcess(SYNCHRONIZE, FALSE, previous_pid)) {
             WaitForSingleObject(prev, 5000);
             CloseHandle(prev);
         }
     }
 
-    wchar_t cur_exe_buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, cur_exe_buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    const std::wstring cur_exe = get_executable_path();
+    if (cur_exe.empty()) {
         return;
     }
 
-    const std::wstring cur_exe(cur_exe_buf, len);
     const std::wstring old_exe = cur_exe + L".old";
     const std::wstring new_exe = cur_exe + L".new";
 
-    for (int i = 0; i < 10; ++i) {
-        if (DeleteFileW(old_exe.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) {
-            break;
-        }
-        Sleep(100);
-    }
-    DeleteFileW(new_exe.c_str());
+    delete_file_with_retry(old_exe, 15, 100);
+    delete_file_with_retry(new_exe, 5, 80);
 }
 
 }  // namespace rambai

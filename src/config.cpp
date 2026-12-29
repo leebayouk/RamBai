@@ -1,14 +1,35 @@
 #include "config.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cwctype>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <unordered_set>
 
 namespace rambai {
 
 namespace {
+
+std::wstring get_executable_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size()) {
+            buf.resize(len);
+            return buf;
+        }
+        if (buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
 
 bool read_bool(const std::wstring& path, const wchar_t* sec, const wchar_t* key, bool def) {
     return GetPrivateProfileIntW(sec, key, def ? 1 : 0, path.c_str()) != 0;
@@ -39,29 +60,6 @@ std::wstring read_str(
     return buf;
 }
 
-uint64_t read_u64(const std::wstring& path, const wchar_t* sec, const wchar_t* key, uint64_t def) {
-    const std::wstring raw = read_str(path, sec, key, L"", 64);
-    if (raw.empty()) {
-        return def;
-    }
-    wchar_t* end = nullptr;
-    const unsigned long long val = std::wcstoull(raw.c_str(), &end, 10);
-    if (end == raw.c_str()) {
-        return def;
-    }
-    return static_cast<uint64_t>(val);
-}
-
-void write_u32(const std::wstring& path, const wchar_t* sec, const wchar_t* key, uint32_t val) {
-    const std::wstring s = std::to_wstring(val);
-    WritePrivateProfileStringW(sec, key, s.c_str(), path.c_str());
-}
-
-void write_u64(const std::wstring& path, const wchar_t* sec, const wchar_t* key, uint64_t val) {
-    const std::wstring s = std::to_wstring(val);
-    WritePrivateProfileStringW(sec, key, s.c_str(), path.c_str());
-}
-
 std::wstring trim_ws(std::wstring_view sv) {
     size_t start = 0;
     while (start < sv.size() && std::iswspace(static_cast<wint_t>(sv[start]))) {
@@ -74,8 +72,47 @@ std::wstring trim_ws(std::wstring_view sv) {
     return std::wstring(sv.substr(start, end - start));
 }
 
+uint64_t read_u64(const std::wstring& path, const wchar_t* sec, const wchar_t* key, uint64_t def) {
+    const std::wstring raw = trim_ws(read_str(path, sec, key, L"", 64));
+    if (raw.empty() || raw.front() == L'-') {
+        return def;
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    const unsigned long long val = std::wcstoull(raw.c_str(), &end, 10);
+    if (errno == ERANGE || end == raw.c_str() || *end != L'\0') {
+        return def;
+    }
+    return static_cast<uint64_t>(val);
+}
+
+bool is_valid_github_repo(std::wstring_view repo) noexcept {
+    const size_t slash = repo.find(L'/');
+    if (slash == std::wstring_view::npos || slash == 0 || slash + 1 >= repo.size()) {
+        return false;
+    }
+    if (repo.find(L'/', slash + 1) != std::wstring_view::npos) {
+        return false;
+    }
+    for (wchar_t ch : repo) {
+        if (ch == L'/') {
+            continue;
+        }
+        const bool ok =
+            (ch >= L'a' && ch <= L'z') ||
+            (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') ||
+            ch == L'-' || ch == L'_' || ch == L'.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::vector<std::wstring> parse_csv_list(const std::wstring& raw) {
     std::vector<std::wstring> out;
+    std::unordered_set<std::wstring> seen;
     size_t pos = 0;
     while (pos <= raw.size()) {
         const size_t comma = raw.find(L',', pos);
@@ -84,11 +121,7 @@ std::vector<std::wstring> parse_csv_list(const std::wstring& raw) {
             : std::wstring_view(raw).substr(pos, comma - pos);
         std::wstring cleaned = trim_ws(token);
         if (!cleaned.empty()) {
-            const std::wstring lower = MemoryEngine::to_lower_copy(cleaned);
-            const bool dup = std::any_of(out.begin(), out.end(), [&](const std::wstring& existing) {
-                return MemoryEngine::to_lower_copy(existing) == lower;
-            });
-            if (!dup) {
+            if (seen.insert(MemoryEngine::to_lower_copy(cleaned)).second) {
                 out.push_back(std::move(cleaned));
             }
         }
@@ -114,9 +147,8 @@ std::wstring join_csv_list(const std::vector<std::wstring>& items) {
 }  // namespace
 
 std::wstring get_ini_path() {
-    wchar_t exe_path[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    const std::wstring exe_path = get_executable_path();
+    if (exe_path.empty()) {
         return L"RamBai.ini";
     }
     std::filesystem::path p(exe_path);
@@ -151,13 +183,14 @@ AppConfig load_config(const std::wstring& path) {
     cfg.start_minimized = read_bool(path, L"General", L"StartMinimized", false);
     cfg.minimize_on_close = read_bool(path, L"General", L"MinimizeOnClose", true);
     cfg.sync_windows_accent = read_bool(path, L"General", L"SyncWindowsAccent", false);
+    cfg.snow_theme = read_bool(path, L"UI", L"SnowTheme", true);
     cfg.hotkey_modifiers =
         read_u32(path, L"General", L"HotkeyModifiers", MOD_CONTROL | MOD_ALT, 0, 15);
     cfg.hotkey_vk = read_u32(path, L"General", L"HotkeyVK", 'R', 0x08, 0xFE);
 
     cfg.auto_check_updates = read_bool(path, L"Updates", L"AutoCheck", true);
-    cfg.update_repo = read_str(path, L"Updates", L"Repo", L"leebayouk/RamBai");
-    if (cfg.update_repo.find(L'/') == std::wstring::npos) {
+    cfg.update_repo = trim_ws(read_str(path, L"Updates", L"Repo", L"leebayouk/RamBai"));
+    if (!is_valid_github_repo(cfg.update_repo)) {
         cfg.update_repo = L"leebayouk/RamBai";
     }
 
@@ -167,46 +200,100 @@ AppConfig load_config(const std::wstring& path) {
 }
 
 void save_config(const std::wstring& path, const AppConfig& cfg) {
-    write_u32(path, L"Clean", L"WorkingSets", cfg.deep_clean.working_sets ? 1 : 0);
-    write_u32(path, L"Clean", L"SystemFileCache", cfg.deep_clean.system_file_cache ? 1 : 0);
-    write_u32(path, L"Clean", L"ModifiedList", cfg.deep_clean.modified_list ? 1 : 0);
-    write_u32(path, L"Clean", L"StandbyList", cfg.deep_clean.standby_list ? 1 : 0);
-    write_u32(
-        path,
-        L"Clean",
-        L"LowPriorityStandbyOnly",
-        cfg.deep_clean.low_priority_standby_only ? 1 : 0
-    );
-    write_u32(path, L"Clean", L"CombinePages", cfg.deep_clean.combine_pages ? 1 : 0);
-    write_u32(path, L"Clean", L"RegistryCache", cfg.deep_clean.registry_cache ? 1 : 0);
-    write_u32(
-        path,
-        L"Clean",
-        L"AutoProtectForeground",
-        cfg.deep_clean.auto_protect_foreground ? 1 : 0
-    );
     const std::wstring excluded_csv = join_csv_list(cfg.deep_clean.excluded_processes);
-    WritePrivateProfileStringW(L"Clean", L"ExcludedProcesses", excluded_csv.c_str(), path.c_str());
+    const std::wstring repo = is_valid_github_repo(cfg.update_repo)
+        ? cfg.update_repo
+        : std::wstring(L"leebayouk/RamBai");
 
-    write_u32(path, L"Auto", L"Enabled", cfg.auto_clean_enabled ? 1 : 0);
-    write_u32(path, L"Auto", L"SafeCleanOnly", cfg.auto_clean_safe_only ? 1 : 0);
-    write_u32(path, L"Auto", L"PauseInFullscreen", cfg.pause_in_fullscreen ? 1 : 0);
-    write_u32(path, L"Auto", L"RamPercentThreshold", cfg.auto_ram_percent_threshold);
-    write_u32(path, L"Auto", L"StandbyMbThreshold", cfg.auto_standby_mb_threshold);
-    write_u32(path, L"Auto", L"FreeMbFloor", cfg.auto_free_mb_floor);
-    write_u32(path, L"Auto", L"CooldownSeconds", cfg.auto_cooldown_seconds);
+    const std::wstring content = std::format(
+        L"[Clean]\r\n"
+        L"WorkingSets={}\r\n"
+        L"SystemFileCache={}\r\n"
+        L"ModifiedList={}\r\n"
+        L"StandbyList={}\r\n"
+        L"LowPriorityStandbyOnly={}\r\n"
+        L"CombinePages={}\r\n"
+        L"RegistryCache={}\r\n"
+        L"AutoProtectForeground={}\r\n"
+        L"ExcludedProcesses={}\r\n"
+        L"\r\n"
+        L"[Auto]\r\n"
+        L"Enabled={}\r\n"
+        L"SafeCleanOnly={}\r\n"
+        L"PauseInFullscreen={}\r\n"
+        L"RamPercentThreshold={}\r\n"
+        L"StandbyMbThreshold={}\r\n"
+        L"FreeMbFloor={}\r\n"
+        L"CooldownSeconds={}\r\n"
+        L"\r\n"
+        L"[General]\r\n"
+        L"StartMinimized={}\r\n"
+        L"MinimizeOnClose={}\r\n"
+        L"SyncWindowsAccent={}\r\n"
+        L"HotkeyModifiers={}\r\n"
+        L"HotkeyVK={}\r\n"
+        L"\r\n"
+        L"[UI]\r\n"
+        L"SnowTheme={}\r\n"
+        L"\r\n"
+        L"[Updates]\r\n"
+        L"AutoCheck={}\r\n"
+        L"Repo={}\r\n"
+        L"\r\n"
+        L"[Stats]\r\n"
+        L"LifetimeReclaimedBytes={}\r\n"
+        L"LifetimeCleanCount={}\r\n",
+        cfg.deep_clean.working_sets ? 1 : 0,
+        cfg.deep_clean.system_file_cache ? 1 : 0,
+        cfg.deep_clean.modified_list ? 1 : 0,
+        cfg.deep_clean.standby_list ? 1 : 0,
+        cfg.deep_clean.low_priority_standby_only ? 1 : 0,
+        cfg.deep_clean.combine_pages ? 1 : 0,
+        cfg.deep_clean.registry_cache ? 1 : 0,
+        cfg.deep_clean.auto_protect_foreground ? 1 : 0,
+        excluded_csv,
+        cfg.auto_clean_enabled ? 1 : 0,
+        cfg.auto_clean_safe_only ? 1 : 0,
+        cfg.pause_in_fullscreen ? 1 : 0,
+        cfg.auto_ram_percent_threshold,
+        cfg.auto_standby_mb_threshold,
+        cfg.auto_free_mb_floor,
+        cfg.auto_cooldown_seconds,
+        cfg.start_minimized ? 1 : 0,
+        cfg.minimize_on_close ? 1 : 0,
+        cfg.sync_windows_accent ? 1 : 0,
+        cfg.hotkey_modifiers,
+        cfg.hotkey_vk,
+        cfg.snow_theme ? 1 : 0,
+        cfg.auto_check_updates ? 1 : 0,
+        repo,
+        cfg.lifetime_reclaimed_bytes,
+        cfg.lifetime_clean_count
+    );
 
-    write_u32(path, L"General", L"StartMinimized", cfg.start_minimized ? 1 : 0);
-    write_u32(path, L"General", L"MinimizeOnClose", cfg.minimize_on_close ? 1 : 0);
-    write_u32(path, L"General", L"SyncWindowsAccent", cfg.sync_windows_accent ? 1 : 0);
-    write_u32(path, L"General", L"HotkeyModifiers", cfg.hotkey_modifiers);
-    write_u32(path, L"General", L"HotkeyVK", cfg.hotkey_vk);
+    auto write_utf16le = [&](const std::filesystem::path& target) -> bool {
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        static constexpr unsigned char kBom[2] = {0xFF, 0xFE};
+        out.write(reinterpret_cast<const char*>(kBom), sizeof(kBom));
+        out.write(
+            reinterpret_cast<const char*>(content.data()),
+            static_cast<std::streamsize>(content.size() * sizeof(wchar_t))
+        );
+        out.flush();
+        return out.good();
+    };
 
-    write_u32(path, L"Updates", L"AutoCheck", cfg.auto_check_updates ? 1 : 0);
-    WritePrivateProfileStringW(L"Updates", L"Repo", cfg.update_repo.c_str(), path.c_str());
-
-    write_u64(path, L"Stats", L"LifetimeReclaimedBytes", cfg.lifetime_reclaimed_bytes);
-    write_u32(path, L"Stats", L"LifetimeCleanCount", cfg.lifetime_clean_count);
+    const std::wstring tmp_path = path + L".tmp";
+    if (write_utf16le(std::filesystem::path(tmp_path))) {
+        if (MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return;
+        }
+        DeleteFileW(tmp_path.c_str());
+    }
+    write_utf16le(std::filesystem::path(path));
 }
 
 bool is_process_excluded(const AppConfig& cfg, std::wstring_view process_name) {

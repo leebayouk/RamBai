@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -131,20 +132,48 @@ private:
         }
     };
 
+    struct TextWidthKeyView {
+        int px_tenths = 0;
+        int weight = 0;
+        std::wstring_view text;
+    };
+
     struct TextWidthKey {
         int px_tenths = 0;
         int weight = 0;
         std::wstring text;
-
-        bool operator==(const TextWidthKey&) const noexcept = default;
     };
 
     struct TextWidthKeyHash {
+        using is_transparent = void;
+
         size_t operator()(const TextWidthKey& k) const noexcept {
-            size_t h = static_cast<size_t>(k.px_tenths);
-            h = h * 31u + static_cast<size_t>(k.weight);
-            h = h * 31u + std::hash<std::wstring>{}(k.text);
+            return hash_parts(k.px_tenths, k.weight, k.text);
+        }
+        size_t operator()(const TextWidthKeyView& k) const noexcept {
+            return hash_parts(k.px_tenths, k.weight, k.text);
+        }
+
+    private:
+        static size_t hash_parts(int px_tenths, int weight, std::wstring_view text) noexcept {
+            size_t h = static_cast<size_t>(px_tenths);
+            h = h * 31u + static_cast<size_t>(weight);
+            h = h * 31u + std::hash<std::wstring_view>{}(text);
             return h;
+        }
+    };
+
+    struct TextWidthKeyEqual {
+        using is_transparent = void;
+
+        bool operator()(const TextWidthKey& a, const TextWidthKey& b) const noexcept {
+            return a.px_tenths == b.px_tenths && a.weight == b.weight && a.text == b.text;
+        }
+        bool operator()(const TextWidthKey& a, const TextWidthKeyView& b) const noexcept {
+            return a.px_tenths == b.px_tenths && a.weight == b.weight && a.text == b.text;
+        }
+        bool operator()(const TextWidthKeyView& a, const TextWidthKey& b) const noexcept {
+            return a.px_tenths == b.px_tenths && a.weight == b.weight && a.text == b.text;
         }
     };
 
@@ -195,7 +224,8 @@ private:
     void init_snowflakes() noexcept;
     void step_snowflakes(float dt) noexcept;
     void paint_snow(ID2D1RenderTarget* rt, int w, int h);
-    void save_all_config() const;
+    void refresh_cached_strings();
+    [[nodiscard]] UINT snow_interval_ms() const noexcept;
     void sync_animation_targets(bool snap_immediately);
     void ensure_anim_timer(UINT interval_ms = 10);
     void stop_anim_timer() noexcept;
@@ -215,7 +245,7 @@ private:
         bool wrap
     );
     [[nodiscard]] float measure_text_width(
-        const std::wstring& text,
+        std::wstring_view text,
         float font_px,
         DWRITE_FONT_WEIGHT weight
     );
@@ -284,7 +314,7 @@ private:
     D2D1_RECT_F bar_geom_rc_{};
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     std::unordered_map<TextFormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>, TextFormatKeyHash> text_formats_;
-    std::unordered_map<TextWidthKey, float, TextWidthKeyHash> text_width_cache_;
+    std::unordered_map<TextWidthKey, float, TextWidthKeyHash, TextWidthKeyEqual> text_width_cache_;
     std::wstring ui_font_family_ = L"Segoe UI";
 
     HDC back_dc_ = nullptr;
@@ -302,10 +332,26 @@ private:
     bool anim_timer_active_ = false;
     UINT anim_timer_interval_ = 0;
     bool anim_initialized_ = false;
-    bool snow_theme_ = true;
     bool fullscreen_active_ = false;
     bool was_minimized_ = false;
+    bool window_focused_ = true;
     std::array<Snowflake, kSnowflakeCount> snowflakes_{};
+
+    std::wstring cached_meta_badge_;
+    std::wstring cached_about_version_;
+    std::wstring cached_used_total_;
+    std::wstring cached_avail_;
+    std::wstring cached_active_;
+    std::wstring cached_standby_;
+    std::wstring cached_free_;
+    std::wstring cached_reclaimed_;
+    std::array<std::wstring, 3> cached_proc_mem_{};
+    std::wstring cached_pct_str_;
+    uint32_t cached_pct_val_ = 999;
+    std::wstring cached_step_ram_;
+    std::wstring cached_step_standby_;
+    std::wstring cached_step_free_;
+    std::wstring cached_step_cooldown_;
     LARGE_INTEGER qpc_freq_{};
     LARGE_INTEGER last_anim_qpc_{};
     float anim_load_percent_ = 0.0f;

@@ -25,6 +25,7 @@ constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerAnimId = 2;
 constexpr UINT kAnimIntervalMs = 10;
 constexpr UINT kSnowIntervalMs = 33;
+constexpr UINT kSnowUnfocusedIntervalMs = 66;
 constexpr int kHotkeyId = 1;
 constexpr size_t kMaxTopProcesses = 3;
 constexpr size_t kMaxTextWidthCache = 64;
@@ -362,8 +363,11 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
     QueryPerformanceFrequency(&qpc_freq_);
     QueryPerformanceCounter(&last_anim_qpc_);
     items_.reserve(32);
-    snow_theme_ = (GetPrivateProfileIntW(L"UI", L"SnowTheme", 1, ini_path_.c_str()) != 0);
     init_snowflakes();
+    const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
+    cached_meta_badge_ = std::format(L"{} • v{}", elevated ? L"Admin" : L"Limited", kAppVersionW);
+    cached_about_version_ = std::format(L"Version {}  •  Native Windows Memory Cleaner", kAppVersionW);
+    refresh_cached_strings();
     status_line_ = make_ready_status();
 }
 
@@ -490,19 +494,17 @@ IDWriteTextFormat* MainWindow::get_text_format(
 }
 
 float MainWindow::measure_text_width(
-    const std::wstring& text,
+    std::wstring_view text,
     float font_px,
     DWRITE_FONT_WEIGHT weight
 ) {
     if (!dwrite_factory_ || text.empty()) {
         return 0.0f;
     }
-    const TextWidthKey key{
-        static_cast<int>(std::lround(font_px * 10.0f)),
-        static_cast<int>(weight),
-        text
-    };
-    if (const auto it = text_width_cache_.find(key); it != text_width_cache_.end()) {
+    const int px_tenths = static_cast<int>(std::lround(font_px * 10.0f));
+    const int w_int = static_cast<int>(weight);
+    const TextWidthKeyView lookup{px_tenths, w_int, text};
+    if (const auto it = text_width_cache_.find(lookup); it != text_width_cache_.end()) {
         return it->second;
     }
 
@@ -518,7 +520,7 @@ float MainWindow::measure_text_width(
     }
     ComPtr<IDWriteTextLayout> layout;
     if (FAILED(dwrite_factory_->CreateTextLayout(
-            text.c_str(),
+            text.data(),
             static_cast<UINT32>(text.size()),
             fmt,
             1000.0f,
@@ -534,7 +536,7 @@ float MainWindow::measure_text_width(
     if (text_width_cache_.size() >= kMaxTextWidthCache) {
         text_width_cache_.clear();
     }
-    text_width_cache_.emplace(key, metrics.widthIncludingTrailingWhitespace);
+    text_width_cache_.emplace(TextWidthKey{px_tenths, w_int, std::wstring(text)}, metrics.widthIncludingTrailingWhitespace);
     return metrics.widthIncludingTrailingWhitespace;
 }
 
@@ -603,7 +605,7 @@ void MainWindow::draw_divider(ID2D1RenderTarget* rt, float x0, float x1, float y
 }
 
 void MainWindow::refresh_accent_color() noexcept {
-    if (snow_theme_) {
+    if (config_.snow_theme) {
         accent_color_ = rgba(116, 210, 246, 1.0f);
         accent_hover_color_ = rgba(148, 226, 255, 1.0f);
     } else {
@@ -868,14 +870,15 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     if (!start_minimized) {
         refresh_top_processes();
     }
+    refresh_cached_strings();
     rebuild_layout();
     sync_animation_targets(true);
 
     if (!start_minimized) {
         ShowWindow(hwnd_, SW_SHOW);
         UpdateWindow(hwnd_);
-        if (snow_theme_ && !fullscreen_active_) {
-            ensure_anim_timer(kSnowIntervalMs);
+        if (config_.snow_theme && !fullscreen_active_) {
+            ensure_anim_timer(snow_interval_ms());
         }
     } else {
         trim_self_working_set();
@@ -914,7 +917,7 @@ void MainWindow::update_dwm_border_color() noexcept {
     if (!hwnd_) {
         return;
     }
-    const COLORREF border = snow_theme_ ? RGB(72, 114, 148) : RGB(56, 64, 80);
+    const COLORREF border = config_.snow_theme ? RGB(72, 114, 148) : RGB(56, 64, 80);
     DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &border, sizeof(border));
 }
 
@@ -977,7 +980,7 @@ void MainWindow::step_snowflakes(float dt) noexcept {
 }
 
 void MainWindow::paint_snow(ID2D1RenderTarget* rt, int w, int h) {
-    if (!snow_theme_ || !solid_brush_ || w <= 0 || h <= 0) {
+    if (!config_.snow_theme || !solid_brush_ || w <= 0 || h <= 0) {
         return;
     }
     const float fw = rf(w);
@@ -992,9 +995,36 @@ void MainWindow::paint_snow(ID2D1RenderTarget* rt, int w, int h) {
     }
 }
 
-void MainWindow::save_all_config() const {
-    save_config(ini_path_, config_);
-    WritePrivateProfileStringW(L"UI", L"SnowTheme", snow_theme_ ? L"1" : L"0", ini_path_.c_str());
+UINT MainWindow::snow_interval_ms() const noexcept {
+    return window_focused_ ? kSnowIntervalMs : kSnowUnfocusedIntervalMs;
+}
+
+void MainWindow::refresh_cached_strings() {
+    const uint64_t used_phys =
+        (snap_.total_phys_bytes >= snap_.avail_phys_bytes)
+            ? (snap_.total_phys_bytes - snap_.avail_phys_bytes)
+            : 0;
+    cached_used_total_ = std::format(
+        L"{} of {} Total",
+        MemoryEngine::format_bytes(used_phys),
+        MemoryEngine::format_bytes(snap_.total_phys_bytes)
+    );
+    cached_avail_ = std::format(L"{} available", MemoryEngine::format_bytes(snap_.avail_phys_bytes));
+    cached_active_ = MemoryEngine::format_bytes(snap_.active_bytes);
+    cached_standby_ = MemoryEngine::format_bytes(snap_.standby_bytes);
+    cached_free_ = MemoryEngine::format_bytes(snap_.free_zero_bytes);
+    cached_reclaimed_ = std::format(
+        L"Total Reclaimed: {}",
+        MemoryEngine::format_bytes(config_.lifetime_reclaimed_bytes)
+    );
+    const size_t proc_count = std::min(top_processes_.size(), kMaxTopProcesses);
+    for (size_t i = 0; i < proc_count; ++i) {
+        cached_proc_mem_[i] = MemoryEngine::format_bytes(top_processes_[i].working_set_bytes);
+    }
+    cached_step_ram_ = std::format(L"{}%", config_.auto_ram_percent_threshold);
+    cached_step_standby_ = std::format(L"{} MB", config_.auto_standby_mb_threshold);
+    cached_step_free_ = std::format(L"{} MB", config_.auto_free_mb_floor);
+    cached_step_cooldown_ = std::format(L"{} s", config_.auto_cooldown_seconds);
 }
 
 void MainWindow::sync_animation_targets(bool snap_immediately) {
@@ -1080,18 +1110,19 @@ void MainWindow::show_from_tray() {
     clamp_window_to_monitor();
     SetForegroundWindow(hwnd_);
 
-    fullscreen_active_ = snow_theme_ && MemoryEngine::is_fullscreen_app_active();
+    fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
     snap_ = engine_.query_snapshot();
     update_tray_if_changed();
     if (view_ == ViewMode::Dashboard) {
         refresh_top_processes();
     }
+    refresh_cached_strings();
     rebuild_layout();
     sync_animation_targets(true);
     if (clean_busy_) {
         ensure_anim_timer(kAnimIntervalMs);
-    } else if (snow_theme_ && !fullscreen_active_) {
-        ensure_anim_timer(kSnowIntervalMs);
+    } else if (config_.snow_theme && !fullscreen_active_) {
+        ensure_anim_timer(snow_interval_ms());
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1182,7 +1213,7 @@ void MainWindow::step_animations() {
         }
     }
 
-    const bool snow_running = snow_theme_ && !fullscreen_active_;
+    const bool snow_running = config_.snow_theme && !fullscreen_active_;
     if (snow_running) {
         step_snowflakes(dt);
     }
@@ -1191,7 +1222,7 @@ void MainWindow::step_animations() {
     if (any_active) {
         ensure_anim_timer(kAnimIntervalMs);
     } else if (snow_running) {
-        ensure_anim_timer(kSnowIntervalMs);
+        ensure_anim_timer(snow_interval_ms());
     } else {
         stop_anim_timer();
     }
@@ -1210,6 +1241,7 @@ void MainWindow::switch_view(ViewMode next_view) {
     } else if (view_ == ViewMode::Settings) {
         startup_enabled_ = is_startup_task_enabled();
     }
+    refresh_cached_strings();
     rebuild_layout();
     for (const auto& item : items_) {
         if (item.kind == ItemKind::Toggle || item.kind == ItemKind::Checkbox) {
@@ -1242,15 +1274,9 @@ void MainWindow::rebuild_layout() {
     const int set_l = min_l - sx(8) - ctrl_w;
     const int snow_l = set_l - sx(6) - ctrl_w;
 
-    const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
-    const std::wstring meta_badge = std::format(
-        L"{} • v{}",
-        elevated ? L"Admin" : L"Limited",
-        kAppVersionW
-    );
     const int badge_l = pad + sx(104);
     const int badge_w = std::clamp(
-        static_cast<int>(std::ceil(measure_text_width(meta_badge, pt_px(8.0f), DWRITE_FONT_WEIGHT_SEMI_BOLD))) + sx(18),
+        static_cast<int>(std::ceil(measure_text_width(cached_meta_badge_, pt_px(8.0f), DWRITE_FONT_WEIGHT_SEMI_BOLD))) + sx(18),
         sx(96),
         std::max(sx(96), snow_l - sx(12) - badge_l)
     );
@@ -1272,9 +1298,9 @@ void MainWindow::rebuild_layout() {
         {snow_l, ctrl_y, snow_l + ctrl_w, ctrl_y + ctrl_h},
         L"",
         ItemKind::WindowControl,
-        snow_theme_,
+        config_.snow_theme,
         false,
-        snow_theme_,
+        config_.snow_theme,
         ButtonIcon::Snowflake
     });
     items_.push_back({
@@ -1585,11 +1611,11 @@ void MainWindow::update_tray_if_changed(bool force) {
 void MainWindow::refresh_telemetry() {
     snap_ = engine_.query_snapshot();
     update_tray_if_changed();
-    if (snow_theme_) {
+    if (config_.snow_theme) {
         const bool was_fs = fullscreen_active_;
         fullscreen_active_ = MemoryEngine::is_fullscreen_app_active();
         if (was_fs && !fullscreen_active_ && is_ui_active()) {
-            ensure_anim_timer(kSnowIntervalMs);
+            ensure_anim_timer(snow_interval_ms());
         }
     } else {
         fullscreen_active_ = false;
@@ -1613,6 +1639,7 @@ void MainWindow::refresh_telemetry() {
                 }
             }
         }
+        refresh_cached_strings();
         sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -1705,7 +1732,7 @@ void MainWindow::handle_trim_process(size_t index) {
         const uint64_t gained = (reclaimed > 0) ? static_cast<uint64_t>(reclaimed) : 0ULL;
         config_.lifetime_reclaimed_bytes += gained;
         ++config_.lifetime_clean_count;
-        save_all_config();
+        save_config(ini_path_, config_);
 
         snap_ = engine_.query_snapshot();
         update_tray_if_changed();
@@ -1724,6 +1751,7 @@ void MainWindow::handle_trim_process(size_t index) {
     }
 
     refresh_top_processes();
+    refresh_cached_strings();
     rebuild_layout();
     sync_animation_targets(false);
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1773,15 +1801,15 @@ bool MainWindow::handle_hotkey_capture(WPARAM vk) {
 
     UnregisterHotKey(hwnd_, kHotkeyId);
     const uint32_t new_vk = static_cast<uint32_t>(vk);
-    if (RegisterHotKey(hwnd_, kHotkeyId, mods, new_vk)) {
+    if (RegisterHotKey(hwnd_, kHotkeyId, mods | MOD_NOREPEAT, new_vk)) {
         config_.hotkey_modifiers = mods;
         config_.hotkey_vk = new_vk;
-        save_all_config();
+        save_config(ini_path_, config_);
         capturing_hotkey_ = false;
         status_is_alert_ = false;
         status_line_ = std::format(L"Shortcut: {}", format_hotkey(mods, new_vk));
     } else {
-        RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers, config_.hotkey_vk);
+        RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers | MOD_NOREPEAT, config_.hotkey_vk);
         capturing_hotkey_ = false;
         status_is_alert_ = true;
         status_line_ = L"Shortcut already in use.";
@@ -1870,16 +1898,16 @@ void MainWindow::handle_click(ControlId id) {
             switch_view(view_ == ViewMode::About ? ViewMode::Dashboard : ViewMode::About);
             return;
         case ControlId::BtnSnowToggle:
-            snow_theme_ = !snow_theme_;
-            fullscreen_active_ = snow_theme_ && MemoryEngine::is_fullscreen_app_active();
+            config_.snow_theme = !config_.snow_theme;
+            fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
             bg_grad_.Reset();
             bg_grad_w_ = 0;
             bg_grad_h_ = 0;
             update_dwm_border_color();
             refresh_accent_color();
-            save_all_config();
+            save_config(ini_path_, config_);
             status_is_alert_ = false;
-            status_line_ = snow_theme_ ? L"Snow theme enabled." : L"Snow theme disabled.";
+            status_line_ = config_.snow_theme ? L"Snow theme enabled." : L"Snow theme disabled.";
             rebuild_layout();
             sync_animation_targets(false);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2054,7 +2082,7 @@ void MainWindow::handle_click(ControlId id) {
             }
             break;
         case ControlId::BtnOpenIni:
-            save_all_config();
+            save_config(ini_path_, config_);
             ShellExecuteW(hwnd_, L"open", ini_path_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case ControlId::None:
@@ -2063,7 +2091,8 @@ void MainWindow::handle_click(ControlId id) {
     }
 
     if (config_dirty) {
-        save_all_config();
+        save_config(ini_path_, config_);
+        refresh_cached_strings();
         rebuild_layout();
         sync_animation_targets(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2094,14 +2123,14 @@ void MainWindow::paint(HDC hdc) {
         dc_rt_->BeginDraw();
 
         if (mica_enabled_) {
-            dc_rt_->Clear(snow_theme_ ? rgba(11, 19, 32, 0.42f) : rgba(13, 16, 22, 0.34f));
+            dc_rt_->Clear(config_.snow_theme ? rgba(11, 19, 32, 0.42f) : rgba(13, 16, 22, 0.34f));
         } else {
-            dc_rt_->Clear(snow_theme_ ? rgba(11, 18, 30, 1.0f) : rgba(14, 17, 23, 1.0f));
+            dc_rt_->Clear(config_.snow_theme ? rgba(11, 18, 30, 1.0f) : rgba(14, 17, 23, 1.0f));
             if (!bg_grad_ || bg_grad_w_ != w || bg_grad_h_ != h) {
                 bg_grad_.Reset();
                 const D2D1_GRADIENT_STOP bg_stops[2] = {
-                    {0.0f, snow_theme_ ? rgba(17, 28, 45, 1.0f) : rgba(19, 23, 31, 1.0f)},
-                    {1.0f, snow_theme_ ? rgba(9, 15, 25, 1.0f) : rgba(12, 15, 21, 1.0f)}
+                    {0.0f, config_.snow_theme ? rgba(17, 28, 45, 1.0f) : rgba(19, 23, 31, 1.0f)},
+                    {1.0f, config_.snow_theme ? rgba(9, 15, 25, 1.0f) : rgba(12, 15, 21, 1.0f)}
                 };
                 ComPtr<ID2D1GradientStopCollection> coll;
                 if (SUCCEEDED(dc_rt_->CreateGradientStopCollection(bg_stops, 2, &coll)) &&
@@ -2130,7 +2159,7 @@ void MainWindow::paint(HDC hdc) {
             }
         }
 
-        if (snow_theme_) {
+        if (config_.snow_theme) {
             paint_snow(dc_rt_.Get(), w, h);
             draw_divider(dc_rt_.Get(), 0.0f, rf(w), 0.5f, rgba(196, 234, 255, 0.16f));
         }
@@ -2139,7 +2168,7 @@ void MainWindow::paint(HDC hdc) {
         const D2D1_COLOR_F col_text = rgba(244, 247, 252, 1.0f);
         const D2D1_COLOR_F col_sub = rgba(176, 186, 202, 1.0f);
         const D2D1_COLOR_F col_muted = rgba(128, 138, 156, 1.0f);
-        const D2D1_COLOR_F col_divider = snow_theme_
+        const D2D1_COLOR_F col_divider = config_.snow_theme
             ? rgba(186, 228, 255, 0.11f)
             : rgba(255, 255, 255, 0.08f);
         const D2D1_COLOR_F col_accent = accent_color_;
@@ -2181,11 +2210,6 @@ void MainWindow::paint(HDC hdc) {
         );
 
         const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
-        const std::wstring meta_badge = std::format(
-            L"{} • v{}",
-            elevated ? L"Admin" : L"Limited",
-            kAppVersionW
-        );
         const D2D1_RECT_F badge_rc = D2D1::RectF(
             rf(pad + sx(104)),
             rf(sx(17)),
@@ -2201,7 +2225,7 @@ void MainWindow::paint(HDC hdc) {
         );
         draw_text(
             dc_rt_.Get(),
-            meta_badge,
+            cached_meta_badge_,
             pt_px(8.0f),
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             badge_rc,
@@ -2449,13 +2473,9 @@ void MainWindow::paint_footer(ID2D1RenderTarget* rt, int w) {
     );
 
     if (!has_update_pill) {
-        const std::wstring reclaimed_str = std::format(
-            L"Total Reclaimed: {}",
-            MemoryEngine::format_bytes(config_.lifetime_reclaimed_bytes)
-        );
         draw_text(
             rt,
-            reclaimed_str,
+            cached_reclaimed_,
             pt_px(8.5f),
             DWRITE_FONT_WEIGHT_NORMAL,
             D2D1::RectF(right_limit + rf(sx(6)), foot_y, rf(w - pad), foot_y + foot_h),
@@ -2480,10 +2500,14 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
 
     // Split Hero: Large percentage left + Memory details right (auto-scales at 100%).
     const uint32_t display_pct = static_cast<uint32_t>(std::lround(std::clamp(anim_load_percent_, 0.0f, 100.0f)));
+    if (display_pct != cached_pct_val_) {
+        cached_pct_val_ = display_pct;
+        cached_pct_str_ = std::format(L"{}%", display_pct);
+    }
     const float pct_pt = (display_pct >= 100) ? 36.0f : 42.0f;
     draw_text(
         rt,
-        std::format(L"{}%", display_pct),
+        cached_pct_str_,
         pt_px(pct_pt),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         D2D1::RectF(rf(pad), rf(sx(74)), rf(pad + sx(174)), rf(sx(168))),
@@ -2493,10 +2517,6 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
 
     const float meta_x = rf(pad + sx(180));
     const float meta_r = rf(w - pad);
-    const uint64_t used_phys =
-        (snap_.total_phys_bytes >= snap_.avail_phys_bytes)
-            ? (snap_.total_phys_bytes - snap_.avail_phys_bytes)
-            : 0;
 
     draw_text(
         rt,
@@ -2509,11 +2529,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     );
     draw_text(
         rt,
-        std::format(
-            L"{} of {} Total",
-            MemoryEngine::format_bytes(used_phys),
-            MemoryEngine::format_bytes(snap_.total_phys_bytes)
-        ),
+        cached_used_total_,
         pt_px(12.2f),
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         D2D1::RectF(meta_x, rf(sx(108)), meta_r, rf(sx(134))),
@@ -2522,7 +2538,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     );
     draw_text(
         rt,
-        std::format(L"{} available", MemoryEngine::format_bytes(snap_.avail_phys_bytes)),
+        cached_avail_,
         pt_px(9.8f),
         DWRITE_FONT_WEIGHT_NORMAL,
         D2D1::RectF(meta_x, rf(sx(136)), meta_r, rf(sx(158))),
@@ -2608,9 +2624,9 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     static const std::wstring kLblActive = L"Active";
     static const std::wstring kLblStandby = L"Standby";
     static const std::wstring kLblFree = L"Free";
-    draw_leg_item(state_accent, kLblActive, MemoryEngine::format_bytes(snap_.active_bytes));
-    draw_leg_item(col_standby, kLblStandby, MemoryEngine::format_bytes(snap_.standby_bytes));
-    draw_leg_item(rgba(84, 94, 114, 1.0f), kLblFree, MemoryEngine::format_bytes(snap_.free_zero_bytes));
+    draw_leg_item(state_accent, kLblActive, cached_active_);
+    draw_leg_item(col_standby, kLblStandby, cached_standby_);
+    draw_leg_item(rgba(84, 94, 114, 1.0f), kLblFree, cached_free_);
 
     // Top Processes section.
     draw_text(
@@ -2676,7 +2692,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
             );
             draw_text(
                 rt,
-                MemoryEngine::format_bytes(top_processes_[i].working_set_bytes),
+                cached_proc_mem_[i],
                 pt_px(9.5f),
                 DWRITE_FONT_WEIGHT_NORMAL,
                 D2D1::RectF(px_name_r + rf(sx(6)), y0, px_mem_r, y1),
@@ -2733,10 +2749,10 @@ void MainWindow::paint_settings(ID2D1RenderTarget* rt, int w) {
         draw_text(rt, val, pt_px(8.4f), DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(val_l, y0, val_r, y1), col_text, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    draw_step_label(0, sx(146), L"RAM Limit", std::format(L"{}%", config_.auto_ram_percent_threshold));
-    draw_step_label(1, sx(146), L"Standby", std::format(L"{} MB", config_.auto_standby_mb_threshold));
-    draw_step_label(0, sx(174), L"Free Floor", std::format(L"{} MB", config_.auto_free_mb_floor));
-    draw_step_label(1, sx(174), L"Cooldown", std::format(L"{} s", config_.auto_cooldown_seconds));
+    draw_step_label(0, sx(146), L"RAM Limit", cached_step_ram_);
+    draw_step_label(1, sx(146), L"Standby", cached_step_standby_);
+    draw_step_label(0, sx(174), L"Free Floor", cached_step_free_);
+    draw_step_label(1, sx(174), L"Cooldown", cached_step_cooldown_);
 
     draw_divider(rt, rf(pad), rf(w - pad), rf(sx(202)), col_div);
 
@@ -2796,7 +2812,7 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w) {
     );
     draw_text(
         rt,
-        std::format(L"Version {}  •  Native Windows Memory Cleaner", kAppVersionW),
+        cached_about_version_,
         pt_px(9.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
         D2D1::RectF(tx, rf(sx(102)), tr, rf(sx(120))),
@@ -2900,7 +2916,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             dpi_ = GetDpiForWindow(hwnd_);
             msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
             apply_dark_mica_chrome();
-            fullscreen_active_ = snow_theme_ && MemoryEngine::is_fullscreen_app_active();
+            fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
             snap_ = engine_.query_snapshot();
             const std::wstring tip = make_tray_tooltip();
             last_tray_pct_ = snap_.memory_load_percent;
@@ -2914,7 +2930,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 config_.auto_ram_percent_threshold,
                 tip
             );
-            RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers, config_.hotkey_vk);
+            RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers | MOD_NOREPEAT, config_.hotkey_vk);
             SetTimer(hwnd_, kTimerRefreshId, 1000, nullptr);
             if (config_.auto_check_updates) {
                 start_update_check(true);
@@ -3033,7 +3049,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
             const ControlId hit = hit_test(pt);
             if (hit == ControlId::None) {
-                ReleaseCapture();
+                if (GetCapture() == hwnd_) {
+                    ReleaseCapture();
+                }
                 SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             } else if (is_control_enabled(hit)) {
                 pressed_id_ = hit;
@@ -3105,7 +3123,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_ENDSESSION:
             if (wparam == TRUE) {
-                save_all_config();
+                save_config(ini_path_, config_);
                 tray_.destroy();
             }
             return 0;
@@ -3119,12 +3137,15 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 const bool restored_from_min = was_minimized_;
                 was_minimized_ = false;
                 if (restored_from_min) {
-                    fullscreen_active_ = snow_theme_ && MemoryEngine::is_fullscreen_app_active();
+                    fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
                     snap_ = engine_.query_snapshot();
                     update_tray_if_changed();
                     if (view_ == ViewMode::Dashboard) {
                         refresh_top_processes();
                     }
+                }
+                if (restored_from_min) {
+                    refresh_cached_strings();
                 }
                 rebuild_layout();
                 if (restored_from_min) {
@@ -3132,15 +3153,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 }
                 if (clean_busy_) {
                     ensure_anim_timer(kAnimIntervalMs);
-                } else if (snow_theme_ && !fullscreen_active_) {
-                    ensure_anim_timer(kSnowIntervalMs);
+                } else if (config_.snow_theme && !fullscreen_active_) {
+                    ensure_anim_timer(snow_interval_ms());
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
-        case WM_ACTIVATE:
-            if (LOWORD(wparam) == WA_INACTIVE) {
+        case WM_ACTIVATE: {
+            window_focused_ = (LOWORD(wparam) != WA_INACTIVE);
+            if (!window_focused_) {
                 const bool had_state =
                     (hovered_id_ != ControlId::None || pressed_id_ != ControlId::None || capturing_hotkey_);
                 hovered_id_ = ControlId::None;
@@ -3155,9 +3177,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (had_state) {
                     ensure_anim_timer();
                     InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (config_.snow_theme && !fullscreen_active_ && anim_timer_active_ && anim_timer_interval_ == kSnowIntervalMs) {
+                    ensure_anim_timer(kSnowUnfocusedIntervalMs);
                 }
+            } else if (config_.snow_theme && !fullscreen_active_ && anim_timer_active_ && anim_timer_interval_ == kSnowUnfocusedIntervalMs) {
+                ensure_anim_timer(kSnowIntervalMs);
             }
             break;
+        }
 
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
@@ -3247,7 +3274,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                     : 0ULL;
                 config_.lifetime_reclaimed_bytes += gained;
                 ++config_.lifetime_clean_count;
-                save_all_config();
+                save_config(ini_path_, config_);
 
                 if (rep.steps_failed == 0) {
                     status_line_ = std::format(
@@ -3272,10 +3299,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (view_ == ViewMode::Dashboard) {
                     refresh_top_processes();
                 }
+                refresh_cached_strings();
                 rebuild_layout();
                 sync_animation_targets(false);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else {
+                refresh_cached_strings();
                 rebuild_layout();
             }
             return 0;
