@@ -1,35 +1,117 @@
+<div align="center">
+
 # RamBai
 
-Ultra-light native Win32 C++20 RAM cleaner for Windows 10 and Windows 11 (x64). Built with Direct2D and DirectWrite over Windows 11 Dark Mica, direct NT kernel page-list telemetry, game-safe Standby cleaning, per-process working-set protection and trimming, UAC-free Windows startup integration, fullscreen-aware auto-clean, built-in Settings and About views, embedded auto-updater, and headless CLI switches.
+**Lightweight, native C++20 Windows memory cleaner with live kernel telemetry, game-friendly cleaning, smart auto-clean, and an optional Snow Theme.**
 
-Created by **leebayouk** and **Gemini**.
+![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white)
+![Direct2D](https://img.shields.io/badge/UI-Win32%20%2F%20Direct2D-74D2F6?style=flat-square)
+![Latest Release](https://img.shields.io/github/v/release/leebayouk/RamBai?style=flat-square&color=46D68E&label=release)
 
-## Features
+<br />
 
-- **Sharp Direct2D + DirectWrite Dark Mica UI:** Frameless Windows 11 Dark Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), live Windows accent color synchronization, radial memory ring gauge, 60-second memory load sparkline, session and lifetime reclaimed memory counters, and clean dark fallback on Windows 10.
-- **Kernel Page-List Telemetry:** Reads `SystemMemoryListInformation` and `SystemFileCacheInformationEx` directly from `ntdll.dll` for live Active Memory, Modified Memory, Standby Memory, Free and Zeroed Memory, and System File Cache metrics.
-- **Top Memory Processes & Foreground Protection:** Displays the top memory-consuming processes on the Dashboard with one-click **Trim** and **Protect** buttons, plus automatic foreground application protection so active games or recorders are skipped during Deep Clean working-set passes.
-- **Safe Clean & Deep Clean:** Safe Clean purges Standby memory (with optional Low-Priority Standby mode) and combines duplicate physical pages without evicting active working sets. Deep Clean adds selectable Working Sets, System File Cache, Modified Page List, and Registry Cache cleanup.
-- **Smart Auto-Clean & In-App Settings:** Triggers on configurable memory load or Standby buildup thresholds with cooldown hysteresis, fullscreen pause, elevated Windows Task Scheduler logon startup (`--minimized` without UAC prompts), and interactive Global Shortcut recording.
-- **High-Visibility Tray Icon:** DirectWrite anti-aliased bold percentage tile in the system tray with threshold-synced warning/critical coloring, detailed Active/Standby/Free hover tooltip, configurable Minimize to Tray on Close behavior, and middle-click instant Safe Clean.
-- **Built-In Auto-Updater:** Checks GitHub Releases over WinHTTP, verifies Windows executable headers and SHA-256 against `SHA256SUMS.txt`, swaps the binary atomically, and relaunches.
+<img src="docs/preview.png" alt="RamBai Interface Preview" width="880" />
 
-## CLI Usage
+</div>
 
-```cmd
-RamBai.exe --clean-standby   # Purge Standby Page List only
-RamBai.exe --clean-safe      # Purge Standby Page List + Combine Physical Pages
-RamBai.exe --clean-deep      # Run all enabled Deep Clean targets from RamBai.ini
-RamBai.exe --minimized       # Launch directly to the system tray
-```
+---
+
+## Overview
+
+RamBai is a compact, portable Windows utility that reads kernel memory page lists directly from `ntdll.dll` and clears reclaimed memory without bloat, installers, or background runtimes. Built with native Win32, Direct2D, DirectWrite, and Windows 11 Dark Mica, it idles near zero CPU while keeping a DPI-sharp RAM usage badge in the system tray.
+
+## Key Features
+
+* **Live Kernel Telemetry** — Displays real-time physical memory load, Active / Modified / Standby / Free breakdowns, and top memory-consuming processes using a zero-churn `thread_local` scan buffer.
+* **Safe Clean (Game-Friendly)** — Purges the Standby Page List (optionally low-priority only) and combines duplicate physical pages without evicting active application working sets.
+* **Deep Clean (Parallel & Async)** — Trims process working sets in chunked parallel worker threads (respecting excluded apps and optional foreground app protection), flushes modified pages, and clears system file and registry caches without freezing the UI.
+* **Per-Process Trimming** — Trim any of the top 3 processes directly from the dashboard. Hovering or pressing a `Trim` button locks the list so rows do not shift under your cursor.
+* **Smart Auto-Clean** — Trigger automatic Safe or Deep cleans when RAM load crosses a percentage threshold or when high standby memory starves free RAM, with configurable cooldown and automatic pause during fullscreen games or apps.
+* **Dynamic System Tray Badge** — Renders live RAM percentage with color-coded load states (green, amber, red) on cached Direct2D/GDI surfaces scaled for your monitor DPI.
+* **Minimalist Split-Header UI & Snow Theme** — Compact `480 × 560` borderless window with rounded corners, Windows accent sync, cached zero-allocation text rendering, and a toggleable falling Snow Theme (default on, drops to 15 FPS when unfocused, and pauses when hidden, minimized, or in fullscreen).
+* **Hardened Auto-Updater & Atomic Config** — HTTPS-only WinHTTP checks against GitHub Releases with PE header checks, `SHA256SUMS.txt` verification, lock-retry swaps with rollback protection, and atomic UTF-16 LE `RamBai.ini` writes.
+
+## Keyboard Shortcuts & Tray Controls
+
+| Input | Action |
+| :--- | :--- |
+| `Control + Alt + R` *(default)* | Global Safe Clean shortcut (customizable in Settings, `MOD_NOREPEAT`) |
+| `Ctrl + 1` | Run Safe Clean |
+| `Ctrl + 2` | Run Deep Clean |
+| `Ctrl + ,` | Toggle Settings view |
+| `F5` | Refresh telemetry immediately |
+| `Esc` | Return to Dashboard, cancel hotkey capture, or hide to tray |
+| Tray Left-Click | Show or hide RamBai window |
+| Tray Middle-Click | Quick Safe Clean |
+| Tray Right-Click | Context menu (Safe/Deep Clean, Auto-Clean, Low-Priority Standby, Settings, Updates, INI, Exit) |
+
+## Command-Line Flags
+
+RamBai can run headless memory cleans for scripts or scheduled tasks:
+
+| Flag | Description |
+| :--- | :--- |
+| `--clean-standby` | Purge the Standby Page List (respects `LowPriorityStandbyOnly`) and exit |
+| `--clean-safe` | Run the Safe Clean preset (Standby List + Combine Pages) and exit |
+| `--clean-deep` | Run Deep Clean using the targets saved in `RamBai.ini` and exit |
+| `--minimized` | Launch directly to the system tray (used by the optional startup task) |
+| `--cleanup-old <pid>` | Internal updater flag: waits for the previous PID and cleans leftover `.old` / `.new` files |
+
+Headless clean commands return exit code `0` when all attempted steps succeed and `2` if any step fails.
+
+## Configuration (`RamBai.ini`)
+
+RamBai stores settings atomically in `RamBai.ini` next to `RamBai.exe`. You can edit most options from the Settings view or click **Open RamBai.ini**.
+
+| Section | Key | Default | Range / Notes |
+| :--- | :--- | :--- | :--- |
+| `[Clean]` | `WorkingSets` | `1` | Include working sets in Deep Clean |
+| `[Clean]` | `SystemFileCache` | `1` | Trim system file cache in Deep Clean |
+| `[Clean]` | `ModifiedList` | `1` | Flush modified page list in Deep Clean |
+| `[Clean]` | `StandbyList` | `1` | Purge standby page list in Deep Clean |
+| `[Clean]` | `LowPriorityStandbyOnly` | `0` | Only purge low-priority standby pages |
+| `[Clean]` | `CombinePages` | `1` | Combine identical physical memory pages |
+| `[Clean]` | `RegistryCache` | `1` | Reconcile/flush registry cache in Deep Clean |
+| `[Clean]` | `AutoProtectForeground` | `1` | Skip the active foreground app during filtered Deep Clean |
+| `[Clean]` | `ExcludedProcesses` | *(empty)* | Comma-separated executable names (e.g. `game.exe,obs64.exe`) |
+| `[Auto]` | `Enabled` | `0` | Enable Smart Auto-Clean |
+| `[Auto]` | `SafeCleanOnly` | `1` | Use Safe Clean preset for automatic triggers |
+| `[Auto]` | `PauseInFullscreen` | `1` | Pause Auto-Clean while a fullscreen app or game is active |
+| `[Auto]` | `RamPercentThreshold` | `85` | `50`–`99` (%) |
+| `[Auto]` | `StandbyMbThreshold` | `2048` | `256`–`65536` (MB) |
+| `[Auto]` | `FreeMbFloor` | `1024` | `128`–`32768` (MB) |
+| `[Auto]` | `CooldownSeconds` | `120` | `15`–`3600` (seconds) |
+| `[General]` | `StartMinimized` | `0` | Start hidden in the system tray |
+| `[General]` | `MinimizeOnClose` | `1` | Hide to tray when clicking the Close button |
+| `[General]` | `SyncWindowsAccent` | `0` | Match UI accent color to Windows DWM colorization |
+| `[General]` | `HotkeyModifiers` | `3` | Win32 modifier flags (`MOD_CONTROL \| MOD_ALT`) |
+| `[General]` | `HotkeyVK` | `82` | Virtual-key code (`'R'`) |
+| `[UI]` | `SnowTheme` | `1` | Enable winter tint and lightweight falling snow |
+| `[Updates]` | `AutoCheck` | `1` | Check GitHub Releases silently on launch |
+| `[Updates]` | `Repo` | `leebayouk/RamBai` | Valid `owner/repo` slug for release checks |
+| `[Stats]` | `LifetimeReclaimedBytes` | `0` | Cumulative reclaimed memory across sessions |
+| `[Stats]` | `LifetimeCleanCount` | `0` | Cumulative clean and trim actions |
+
+## Download & Run
+
+1. Grab the latest `RamBai.exe` (and optional `SHA256SUMS.txt`) from the [Releases page](https://github.com/leebayouk/RamBai/releases/latest).
+2. Place `RamBai.exe` in its own writable folder so `RamBai.ini` and in-app updates can be stored beside it.
+3. Launch `RamBai.exe` as Administrator so Windows grants the kernel memory privileges required for standby/modified list purging and working-set trimming (`SeProfileSingleProcessPrivilege`, `SeIncreaseQuotaPrivilege`, and `SeDebugPrivilege`).
+
+Without elevation, RamBai still runs in **Limited** mode (indicated in the header badge), though privileged kernel memory commands will fail or be unavailable.
 
 ## Build from Source
 
-```cmd
+**Requirements:** Windows 10 or Windows 11 (x64), CMake `>= 3.24`, and MSVC with C++20 support.
+
+```powershell
 cmake -B build -A x64
-cmake --build build --config Release
+cmake --build build --config Release --parallel
 ```
 
-## License
+The Release binary is generated at `build\Release\RamBai.exe` with `/W4 /permissive- /O2 /GL /LTCG /OPT:REF /OPT:ICF`.
 
-MIT License. See [LICENSE](LICENSE).
+## Credits
+
+Created by **leebayouk** and **Gemini**.
