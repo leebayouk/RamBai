@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
-#include <format>
 #include <vector>
 
 namespace rambai {
@@ -253,13 +252,18 @@ HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshol
         rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, fdim, fdim), r, r), bg);
 
         const uint32_t clamped = std::min<uint32_t>(percent, 99);
-        const std::wstring text = std::format(L"{}", clamped);
-        IDWriteTextFormat* fmt = (clamped < 10) ? fmt_single_.Get() : fmt_double_.Get();
+        wchar_t digits[3]{};
+        UINT32 digit_len = 0;
+        if (clamped >= 10) {
+            digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped / 10));
+        }
+        digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped % 10));
+        IDWriteTextFormat* fmt = (digit_len == 1) ? fmt_single_.Get() : fmt_double_.Get();
 
         const D2D1_RECT_F shadow_rc = D2D1::RectF(-2.0f, 0.0f, fdim + 2.0f, fdim + 2.0f);
         const D2D1_RECT_F text_rc = D2D1::RectF(-2.0f, -1.0f, fdim + 2.0f, fdim + 1.0f);
-        rt_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, shadow_rc, shadow_brush_.Get());
-        rt_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, text_rc, text_brush_.Get());
+        rt_->DrawTextW(digits, digit_len, fmt, shadow_rc, shadow_brush_.Get());
+        rt_->DrawTextW(digits, digit_len, fmt, text_rc, text_brush_.Get());
 
         if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
             SelectObject(mem_dc_, old_bmp);

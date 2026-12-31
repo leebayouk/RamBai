@@ -155,9 +155,6 @@ MemorySnapshot MemoryEngine::query_snapshot() const noexcept {
                 snap.free_zero_bytes + snap.standby_bytes + snap.modified_bytes;
             snap.active_bytes =
                 (snap.total_phys_bytes > non_active) ? (snap.total_phys_bytes - non_active) : 0;
-        } else if (snap.total_phys_bytes >= snap.avail_phys_bytes) {
-            snap.active_bytes = snap.total_phys_bytes - snap.avail_phys_bytes;
-            snap.free_zero_bytes = snap.avail_phys_bytes;
         }
 
         nt::SystemFileCacheInformation fc{};
@@ -172,6 +169,11 @@ MemorySnapshot MemoryEngine::query_snapshot() const noexcept {
             snap.has_file_cache = true;
             snap.file_cache_bytes = static_cast<uint64_t>(fc.current_size);
         }
+    }
+
+    if (!snap.has_kernel_lists && snap.total_phys_bytes >= snap.avail_phys_bytes) {
+        snap.active_bytes = snap.total_phys_bytes - snap.avail_phys_bytes;
+        snap.free_zero_bytes = snap.avail_phys_bytes;
     }
 
     return snap;

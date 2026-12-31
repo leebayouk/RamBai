@@ -542,7 +542,7 @@ float MainWindow::measure_text_width(
 
 void MainWindow::draw_text(
     ID2D1RenderTarget* rt,
-    const std::wstring& text,
+    std::wstring_view text,
     float font_px,
     DWRITE_FONT_WEIGHT weight,
     D2D1_RECT_F rect,
@@ -551,7 +551,7 @@ void MainWindow::draw_text(
     DWRITE_PARAGRAPH_ALIGNMENT v_align,
     bool wrap
 ) {
-    if (!solid_brush_) {
+    if (!solid_brush_ || text.empty()) {
         return;
     }
     IDWriteTextFormat* fmt = get_text_format(font_px, weight, h_align, v_align, wrap);
@@ -560,7 +560,7 @@ void MainWindow::draw_text(
     }
     solid_brush_->SetColor(color);
     rt->DrawTextW(
-        text.c_str(),
+        text.data(),
         static_cast<UINT32>(text.size()),
         fmt,
         rect,
@@ -1924,7 +1924,11 @@ void MainWindow::handle_click(ControlId id) {
                 repo_sv.remove_prefix(1);
             }
             const std::wstring url = L"https://github.com/" + std::wstring(repo_sv);
-            ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                status_is_alert_ = true;
+                status_line_ = L"Could not open GitHub link.";
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             return;
         }
         case ControlId::BtnMinimize:
@@ -2083,7 +2087,11 @@ void MainWindow::handle_click(ControlId id) {
             break;
         case ControlId::BtnOpenIni:
             save_config(ini_path_, config_);
-            ShellExecuteW(hwnd_, L"open", ini_path_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", ini_path_.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                status_is_alert_ = true;
+                status_line_ = L"Could not open RamBai.ini.";
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             break;
         case ControlId::None:
         case ControlId::Count:
@@ -2609,7 +2617,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     const float dot_r = rf(sx(3));
     const float leg_px = pt_px(8.6f);
     float lx = rf(pad);
-    const auto draw_leg_item = [&](D2D1_COLOR_F dot_col, const std::wstring& lbl, const std::wstring& val) {
+    const auto draw_leg_item = [&](D2D1_COLOR_F dot_col, std::wstring_view lbl, std::wstring_view val) {
         solid_brush_->SetColor(dot_col);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx + dot_r, leg_y + leg_h * 0.5f), dot_r, dot_r), solid_brush_.Get());
         lx += dot_r * 2.0f + rf(sx(6));
@@ -2621,12 +2629,9 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
         lx += val_w + rf(sx(14));
     };
 
-    static const std::wstring kLblActive = L"Active";
-    static const std::wstring kLblStandby = L"Standby";
-    static const std::wstring kLblFree = L"Free";
-    draw_leg_item(state_accent, kLblActive, cached_active_);
-    draw_leg_item(col_standby, kLblStandby, cached_standby_);
-    draw_leg_item(rgba(84, 94, 114, 1.0f), kLblFree, cached_free_);
+    draw_leg_item(state_accent, L"Active", cached_active_);
+    draw_leg_item(col_standby, L"Standby", cached_standby_);
+    draw_leg_item(rgba(84, 94, 114, 1.0f), L"Free", cached_free_);
 
     // Top Processes section.
     draw_text(
@@ -2841,7 +2846,7 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     );
 
-    const std::wstring body =
+    static constexpr std::wstring_view body =
         L"• Live Kernel Telemetry: Reads Windows memory page lists directly from ntdll.dll with minimal overhead.\n\n"
         L"• Safe Clean: Purges the Standby Page List and combines duplicate physical pages without evicting active app working sets.\n\n"
         L"• Deep Clean: Trims process working sets in parallel (skipping protected processes), flushes modified pages, and clears system caches.\n\n"
@@ -2930,7 +2935,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 config_.auto_ram_percent_threshold,
                 tip
             );
-            RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers | MOD_NOREPEAT, config_.hotkey_vk);
+            refresh_cached_strings();
+            if (!RegisterHotKey(hwnd_, kHotkeyId, config_.hotkey_modifiers | MOD_NOREPEAT, config_.hotkey_vk)) {
+                status_is_alert_ = true;
+                status_line_ = L"Shortcut in use (change in Settings).";
+            }
             SetTimer(hwnd_, kTimerRefreshId, 1000, nullptr);
             if (config_.auto_check_updates) {
                 start_update_check(true);

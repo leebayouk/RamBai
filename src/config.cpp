@@ -35,18 +35,6 @@ bool read_bool(const std::wstring& path, const wchar_t* sec, const wchar_t* key,
     return GetPrivateProfileIntW(sec, key, def ? 1 : 0, path.c_str()) != 0;
 }
 
-uint32_t read_u32(
-    const std::wstring& path,
-    const wchar_t* sec,
-    const wchar_t* key,
-    uint32_t def,
-    uint32_t min_v,
-    uint32_t max_v
-) {
-    const UINT val = GetPrivateProfileIntW(sec, key, def, path.c_str());
-    return std::clamp<uint32_t>(val, min_v, max_v);
-}
-
 std::wstring read_str(
     const std::wstring& path,
     const wchar_t* sec,
@@ -70,6 +58,30 @@ std::wstring trim_ws(std::wstring_view sv) {
         --end;
     }
     return std::wstring(sv.substr(start, end - start));
+}
+
+uint32_t read_u32(
+    const std::wstring& path,
+    const wchar_t* sec,
+    const wchar_t* key,
+    uint32_t def,
+    uint32_t min_v,
+    uint32_t max_v
+) {
+    const std::wstring raw = trim_ws(read_str(path, sec, key, L"", 64));
+    if (raw.empty()) {
+        return std::clamp<uint32_t>(def, min_v, max_v);
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    const long long val = std::wcstoll(raw.c_str(), &end, 10);
+    if (end == raw.c_str() || *end != L'\0') {
+        return std::clamp<uint32_t>(def, min_v, max_v);
+    }
+    if (errno == ERANGE) {
+        return (val < 0) ? min_v : max_v;
+    }
+    return static_cast<uint32_t>(std::clamp<long long>(val, min_v, max_v));
 }
 
 uint64_t read_u64(const std::wstring& path, const wchar_t* sec, const wchar_t* key, uint64_t def) {
@@ -287,13 +299,18 @@ void save_config(const std::wstring& path, const AppConfig& cfg) {
     };
 
     const std::wstring tmp_path = path + L".tmp";
+    bool saved = false;
     if (write_utf16le(std::filesystem::path(tmp_path))) {
         if (MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            return;
+            saved = true;
+        } else {
+            DeleteFileW(tmp_path.c_str());
         }
-        DeleteFileW(tmp_path.c_str());
     }
-    write_utf16le(std::filesystem::path(path));
+    if (!saved) {
+        write_utf16le(std::filesystem::path(path));
+    }
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
 bool is_process_excluded(const AppConfig& cfg, std::wstring_view process_name) {
@@ -353,11 +370,12 @@ std::wstring format_hotkey(uint32_t modifiers, uint32_t vk) {
     if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) {
         wchar_t key_str[2]{static_cast<wchar_t>(vk), L'\0'};
         append_part(key_str);
-    } else if (vk >= VK_F1 && vk <= VK_F12) {
+    } else if (vk >= VK_F1 && vk <= VK_F24) {
         const std::wstring fkey = std::format(L"F{}", (vk - VK_F1) + 1);
         append_part(fkey.c_str());
     } else {
         switch (vk) {
+            case VK_BACK: append_part(L"Backspace"); break;
             case VK_SPACE: append_part(L"Space"); break;
             case VK_RETURN: append_part(L"Enter"); break;
             case VK_TAB: append_part(L"Tab"); break;

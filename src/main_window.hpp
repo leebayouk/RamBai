@@ -251,7 +251,7 @@ private:
     );
     void draw_text(
         ID2D1RenderTarget* rt,
-        const std::wstring& text,
+        std::wstring_view text,
         float font_px,
         DWRITE_FONT_WEIGHT weight,
         D2D1_RECT_F rect,

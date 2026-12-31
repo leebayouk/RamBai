@@ -386,46 +386,73 @@ bool http_get_bytes(
     return true;
 }
 
+struct ScopedBcryptAlg {
+    BCRYPT_ALG_HANDLE h = nullptr;
+    ~ScopedBcryptAlg() noexcept {
+        if (h) {
+            BCryptCloseAlgorithmProvider(h, 0);
+        }
+    }
+};
+
+struct ScopedBcryptHash {
+    BCRYPT_HASH_HANDLE h = nullptr;
+    ~ScopedBcryptHash() noexcept {
+        if (h) {
+            BCryptDestroyHash(h);
+        }
+    }
+};
+
+bool is_valid_repo_slug(std::wstring_view repo) noexcept {
+    const size_t slash = repo.find(L'/');
+    if (slash == std::wstring_view::npos || slash == 0 || slash + 1 >= repo.size()) {
+        return false;
+    }
+    if (repo.find(L'/', slash + 1) != std::wstring_view::npos) {
+        return false;
+    }
+    for (wchar_t ch : repo) {
+        if (ch == L'/') {
+            continue;
+        }
+        const bool ok =
+            (ch >= L'a' && ch <= L'z') ||
+            (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') ||
+            ch == L'-' || ch == L'_' || ch == L'.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool compute_sha256_hex(const std::string& data, std::string& out_hex) {
     out_hex.clear();
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-
-    auto cleanup = [&]() {
-        if (hash) {
-            BCryptDestroyHash(hash);
-        }
-        if (alg) {
-            BCryptCloseAlgorithmProvider(alg, 0);
-        }
-    };
-
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
-        cleanup();
+    ScopedBcryptAlg alg{};
+    if (BCryptOpenAlgorithmProvider(&alg.h, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
         return false;
     }
 
     DWORD obj_len = 0;
     DWORD hash_len = 0;
     DWORD res_len = 0;
-    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &res_len, 0) < 0 ||
-        BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(hash_len), &res_len, 0) < 0 ||
+    if (BCryptGetProperty(alg.h, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &res_len, 0) < 0 ||
+        BCryptGetProperty(alg.h, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(hash_len), &res_len, 0) < 0 ||
         hash_len != 32) {
-        cleanup();
         return false;
     }
 
     std::vector<UCHAR> hash_obj(obj_len);
     std::vector<UCHAR> digest(hash_len);
 
-    if (BCryptCreateHash(alg, &hash, hash_obj.data(), obj_len, nullptr, 0, 0) < 0 ||
-        BCryptHashData(hash, const_cast<PUCHAR>(reinterpret_cast<const UCHAR*>(data.data())), static_cast<ULONG>(data.size()), 0) < 0 ||
-        BCryptFinishHash(hash, digest.data(), hash_len, 0) < 0) {
-        cleanup();
+    ScopedBcryptHash hash{};
+    if (BCryptCreateHash(alg.h, &hash.h, hash_obj.data(), obj_len, nullptr, 0, 0) < 0 ||
+        BCryptHashData(hash.h, const_cast<PUCHAR>(reinterpret_cast<const UCHAR*>(data.data())), static_cast<ULONG>(data.size()), 0) < 0 ||
+        BCryptFinishHash(hash.h, digest.data(), hash_len, 0) < 0) {
         return false;
     }
-
-    cleanup();
 
     static constexpr char kHex[] = "0123456789abcdef";
     out_hex.reserve(64);
@@ -495,6 +522,10 @@ std::optional<std::string> find_expected_sha256(std::string_view sums_text, std:
 
 UpdateInfo check_for_update(const std::wstring& github_repo) {
     UpdateInfo info{};
+    if (!is_valid_repo_slug(github_repo)) {
+        info.error = L"Invalid update repository";
+        return info;
+    }
     const std::wstring api_url =
         std::format(L"https://api.github.com/repos/{}/releases/latest", github_repo);
 
@@ -578,7 +609,7 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
     }
 
     const std::wstring new_exe = cur_exe + L".new";
-    const std::wstring old_exe = cur_exe + L".old";
+    std::wstring old_exe = cur_exe + L".old";
 
     {
         std::ofstream out(std::filesystem::path(new_exe), std::ios::binary | std::ios::trunc);
@@ -594,7 +625,9 @@ UpdateInstallResult download_and_install_update(const UpdateInfo& info) {
         }
     }
 
-    delete_file_with_retry(old_exe, 5, 80);
+    if (!delete_file_with_retry(old_exe, 5, 80)) {
+        old_exe = std::format(L"{}.old.{}", cur_exe, GetCurrentProcessId());
+    }
     if (!move_file_with_retry(cur_exe, old_exe)) {
         const DWORD move_err = GetLastError();
         DeleteFileW(new_exe.c_str());
@@ -674,6 +707,19 @@ void cleanup_stale_update_files(DWORD previous_pid) noexcept {
 
     delete_file_with_retry(old_exe, 15, 100);
     delete_file_with_retry(new_exe, 5, 80);
+
+    const std::wstring pattern = cur_exe + L".old.*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE find_h = FindFirstFileW(pattern.c_str(), &fd);
+    if (find_h != INVALID_HANDLE_VALUE) {
+        const std::filesystem::path dir = std::filesystem::path(cur_exe).parent_path();
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                delete_file_with_retry((dir / fd.cFileName).wstring(), 3, 50);
+            }
+        } while (FindNextFileW(find_h, &fd));
+        FindClose(find_h);
+    }
 }
 
 }  // namespace rambai
