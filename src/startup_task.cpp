@@ -193,7 +193,7 @@ bool set_startup_task_enabled(bool enable, std::wstring* error_out) {
     ComPtr<IRegistrationInfo> reg_info;
     if (SUCCEEDED(task_def->get_RegistrationInfo(&reg_info)) && reg_info) {
         UniqueBstr author(L"leebayouk");
-        UniqueBstr desc(L"Launch RamBai minimized to the system tray with elevated privileges.");
+        UniqueBstr desc(L"Start RamBai memory cleaner minimized to the system tray with elevated privileges for live RAM monitoring and auto-cleaning.");
         if (author) {
             reg_info->put_Author(author.get());
         }

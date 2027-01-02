@@ -22,6 +22,8 @@
 
 namespace rambai {
 
+inline constexpr wchar_t kShowWindowMsgName[] = L"RamBai_ShowWindow_Message";
+
 class MainWindow {
 public:
     MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini_path);
@@ -218,7 +220,14 @@ private:
     void refresh_telemetry();
     void refresh_top_processes();
     void update_tray_if_changed(bool force = false);
-    bool evaluate_auto_clean();
+    bool evaluate_auto_clean(bool fullscreen_now);
+    void set_eco_qos(bool enable) noexcept;
+    void update_refresh_timer(bool background, bool force = false) noexcept;
+    [[nodiscard]] static bool is_stepper_id(ControlId id) noexcept;
+    void apply_stepper_click(ControlId id);
+    void stop_stepper_repeat(bool flush_config) noexcept;
+    [[nodiscard]] std::wstring_view tooltip_for_control(ControlId id) const noexcept;
+    void stop_tooltip_timer() noexcept;
     [[nodiscard]] D2D1_COLOR_F target_state_color() const noexcept;
     void compute_memory_ratios(float& active_out, float& mod_out, float& standby_out) const noexcept;
     void init_snowflakes() noexcept;
@@ -293,6 +302,7 @@ private:
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
     UINT msg_taskbar_created_ = 0;
+    UINT msg_show_window_ = 0;
     bool mica_enabled_ = false;
     bool dwm_rounded_ = false;
     ViewMode view_ = ViewMode::Dashboard;
@@ -335,6 +345,15 @@ private:
     bool fullscreen_active_ = false;
     bool was_minimized_ = false;
     bool window_focused_ = true;
+    bool eco_qos_enabled_ = false;
+    bool refresh_timer_bg_ = false;
+    bool stepper_repeat_active_ = false;
+    bool stepper_repeat_fast_ = false;
+    bool stepper_config_dirty_ = false;
+    bool tooltip_timer_active_ = false;
+    bool tooltip_visible_ = false;
+    ControlId tooltip_id_ = ControlId::None;
+    std::wstring_view tooltip_text_;
     std::array<Snowflake, kSnowflakeCount> snowflakes_{};
 
     std::wstring cached_meta_badge_;

@@ -23,9 +23,18 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"RamBaiMainWindowClass";
 constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerAnimId = 2;
+constexpr UINT_PTR kTimerRepeatId = 3;
+constexpr UINT_PTR kTimerTooltipId = 4;
 constexpr UINT kAnimIntervalMs = 10;
 constexpr UINT kSnowIntervalMs = 33;
 constexpr UINT kSnowUnfocusedIntervalMs = 66;
+constexpr UINT kRefreshFgMs = 1000;
+constexpr ULONG kRefreshFgTolMs = 150;
+constexpr UINT kRefreshBgMs = 2000;
+constexpr ULONG kRefreshBgTolMs = 500;
+constexpr UINT kRepeatInitialMs = 380;
+constexpr UINT kRepeatFastMs = 85;
+constexpr UINT kTooltipDelayMs = 400;
 constexpr int kHotkeyId = 1;
 constexpr size_t kMaxTopProcesses = 3;
 constexpr size_t kMaxTextWidthCache = 64;
@@ -366,7 +375,7 @@ MainWindow::MainWindow(MemoryEngine& engine, AppConfig& config, std::wstring ini
     init_snowflakes();
     const bool elevated = engine_.is_elevated() && engine_.has_profile_priv();
     cached_meta_badge_ = std::format(L"{} • v{}", elevated ? L"Admin" : L"Limited", kAppVersionW);
-    cached_about_version_ = std::format(L"Version {}  •  Native Windows Memory Cleaner", kAppVersionW);
+    cached_about_version_ = std::format(L"Version {}  •  Lightweight Windows Memory Cleaner", kAppVersionW);
     refresh_cached_strings();
     status_line_ = make_ready_status();
 }
@@ -875,12 +884,20 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized) {
     sync_animation_targets(true);
 
     if (!start_minimized) {
+        set_eco_qos(false);
+        update_refresh_timer(false, true);
         ShowWindow(hwnd_, SW_SHOW);
         UpdateWindow(hwnd_);
         if (config_.snow_theme && !fullscreen_active_) {
             ensure_anim_timer(snow_interval_ms());
         }
     } else {
+        reset_device_resources();
+        release_backbuffer();
+        text_formats_.clear();
+        text_width_cache_.clear();
+        update_refresh_timer(true, true);
+        set_eco_qos(true);
         trim_self_working_set();
     }
     return true;
@@ -1076,7 +1093,94 @@ bool MainWindow::is_control_enabled(ControlId id) const noexcept {
     return id != ControlId::None;
 }
 
+void MainWindow::set_eco_qos(bool enable) noexcept {
+    if (eco_qos_enabled_ == enable) {
+        return;
+    }
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pts.StateMask = enable ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts))) {
+        eco_qos_enabled_ = enable;
+    }
+}
+
+void MainWindow::update_refresh_timer(bool background, bool force) noexcept {
+    if (!hwnd_) {
+        return;
+    }
+    if (!force && refresh_timer_bg_ == background) {
+        return;
+    }
+    refresh_timer_bg_ = background;
+    if (background) {
+        SetCoalescableTimer(hwnd_, kTimerRefreshId, kRefreshBgMs, nullptr, kRefreshBgTolMs);
+    } else {
+        SetCoalescableTimer(hwnd_, kTimerRefreshId, kRefreshFgMs, nullptr, kRefreshFgTolMs);
+    }
+}
+
+bool MainWindow::is_stepper_id(ControlId id) noexcept {
+    switch (id) {
+        case ControlId::BtnStepRamMinus:
+        case ControlId::BtnStepRamPlus:
+        case ControlId::BtnStepStandbyMinus:
+        case ControlId::BtnStepStandbyPlus:
+        case ControlId::BtnStepFreeMinus:
+        case ControlId::BtnStepFreePlus:
+        case ControlId::BtnStepCooldownMinus:
+        case ControlId::BtnStepCooldownPlus:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void MainWindow::stop_stepper_repeat(bool flush_config) noexcept {
+    if (hwnd_ && stepper_repeat_active_) {
+        KillTimer(hwnd_, kTimerRepeatId);
+    }
+    stepper_repeat_active_ = false;
+    stepper_repeat_fast_ = false;
+    if (flush_config && stepper_config_dirty_) {
+        stepper_config_dirty_ = false;
+        save_config(ini_path_, config_);
+    } else if (!flush_config) {
+        stepper_config_dirty_ = false;
+    }
+}
+
+std::wstring_view MainWindow::tooltip_for_control(ControlId id) const noexcept {
+    switch (id) {
+        case ControlId::BtnLogoAbout:
+            return L"About RamBai";
+        case ControlId::BtnSnowToggle:
+            return config_.snow_theme ? L"Snow Theme: On" : L"Snow Theme: Off";
+        case ControlId::BtnSettingsToggle:
+            return (view_ == ViewMode::Settings) ? L"Back to Dashboard" : L"Settings (Ctrl+,)";
+        case ControlId::BtnMinimize:
+            return L"Minimize";
+        case ControlId::BtnClose:
+            return config_.minimize_on_close ? L"Hide to Tray" : L"Close";
+        default:
+            return {};
+    }
+}
+
+void MainWindow::stop_tooltip_timer() noexcept {
+    if (hwnd_ && tooltip_timer_active_) {
+        KillTimer(hwnd_, kTimerTooltipId);
+    }
+    tooltip_timer_active_ = false;
+}
+
 void MainWindow::clear_pointer_state() noexcept {
+    stop_stepper_repeat(true);
+    stop_tooltip_timer();
+    tooltip_visible_ = false;
+    tooltip_id_ = ControlId::None;
+    tooltip_text_ = {};
     if (hwnd_ && GetCapture() == hwnd_) {
         ReleaseCapture();
     }
@@ -1098,6 +1202,14 @@ void MainWindow::hide_to_tray() {
     if (hwnd_) {
         ShowWindow(hwnd_, SW_HIDE);
     }
+    reset_device_resources();
+    release_backbuffer();
+    text_formats_.clear();
+    text_width_cache_.clear();
+    update_refresh_timer(true);
+    if (!clean_busy_) {
+        set_eco_qos(true);
+    }
     trim_self_working_set();
 }
 
@@ -1106,6 +1218,8 @@ void MainWindow::show_from_tray() {
         return;
     }
     was_minimized_ = false;
+    set_eco_qos(false);
+    update_refresh_timer(false);
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
     clamp_window_to_monitor();
     SetForegroundWindow(hwnd_);
@@ -1611,19 +1725,26 @@ void MainWindow::update_tray_if_changed(bool force) {
 void MainWindow::refresh_telemetry() {
     snap_ = engine_.query_snapshot();
     update_tray_if_changed();
-    if (config_.snow_theme) {
+
+    const bool ui_active = is_ui_active();
+    const bool need_fs_check =
+        (config_.snow_theme && ui_active) ||
+        (config_.auto_clean_enabled && config_.pause_in_fullscreen);
+    const bool fs_now = need_fs_check ? MemoryEngine::is_fullscreen_app_active() : false;
+
+    if (config_.snow_theme && ui_active) {
         const bool was_fs = fullscreen_active_;
-        fullscreen_active_ = MemoryEngine::is_fullscreen_app_active();
-        if (was_fs && !fullscreen_active_ && is_ui_active()) {
+        fullscreen_active_ = fs_now;
+        if (was_fs && !fullscreen_active_) {
             ensure_anim_timer(snow_interval_ms());
         }
-    } else {
+    } else if (!config_.snow_theme) {
         fullscreen_active_ = false;
     }
 
-    const bool auto_cleaned = evaluate_auto_clean();
+    const bool auto_cleaned = evaluate_auto_clean(fs_now);
 
-    if (!auto_cleaned && is_ui_active()) {
+    if (!auto_cleaned && ui_active) {
         if (view_ == ViewMode::Dashboard) {
             const bool hovering_trim =
                 hovered_id_ == ControlId::BtnProcTrim0 ||
@@ -1645,7 +1766,7 @@ void MainWindow::refresh_telemetry() {
     }
 }
 
-bool MainWindow::evaluate_auto_clean() {
+bool MainWindow::evaluate_auto_clean(bool fullscreen_now) {
     if (!config_.auto_clean_enabled || clean_busy_) {
         return false;
     }
@@ -1659,7 +1780,7 @@ bool MainWindow::evaluate_auto_clean() {
         }
     }
 
-    if (config_.pause_in_fullscreen && MemoryEngine::is_fullscreen_app_active()) {
+    if (config_.pause_in_fullscreen && fullscreen_now) {
         return false;
     }
 
@@ -1695,6 +1816,7 @@ void MainWindow::start_clean_async(const CleanOptions& opts, std::wstring tag, C
         clean_thread_.join();
     }
 
+    set_eco_qos(false);
     clean_busy_ = true;
     clean_trigger_btn_ = trigger_btn;
     clean_pulse_phase_ = 0.0f;
@@ -1886,6 +2008,48 @@ MainWindow::ControlId MainWindow::hit_test(POINT pt) const noexcept {
     return ControlId::None;
 }
 
+void MainWindow::apply_stepper_click(ControlId id) {
+    bool changed_ram = false;
+    switch (id) {
+        case ControlId::BtnStepRamMinus:
+            config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, -5, 50, 95);
+            changed_ram = true;
+            break;
+        case ControlId::BtnStepRamPlus:
+            config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, 5, 50, 95);
+            changed_ram = true;
+            break;
+        case ControlId::BtnStepStandbyMinus:
+            config_.auto_standby_mb_threshold = step_clamp_u32(config_.auto_standby_mb_threshold, -512, 512, 32768);
+            break;
+        case ControlId::BtnStepStandbyPlus:
+            config_.auto_standby_mb_threshold = step_clamp_u32(config_.auto_standby_mb_threshold, 512, 512, 32768);
+            break;
+        case ControlId::BtnStepFreeMinus:
+            config_.auto_free_mb_floor = step_clamp_u32(config_.auto_free_mb_floor, -256, 256, 16384);
+            break;
+        case ControlId::BtnStepFreePlus:
+            config_.auto_free_mb_floor = step_clamp_u32(config_.auto_free_mb_floor, 256, 256, 16384);
+            break;
+        case ControlId::BtnStepCooldownMinus:
+            config_.auto_cooldown_seconds = step_clamp_u32(config_.auto_cooldown_seconds, -15, 15, 1800);
+            break;
+        case ControlId::BtnStepCooldownPlus:
+            config_.auto_cooldown_seconds = step_clamp_u32(config_.auto_cooldown_seconds, 15, 15, 1800);
+            break;
+        default:
+            return;
+    }
+    if (changed_ram) {
+        update_tray_if_changed();
+    }
+    refresh_cached_strings();
+    sync_animation_targets(false);
+    if (is_ui_active()) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void MainWindow::handle_click(ControlId id) {
     if (!is_control_enabled(id)) {
         return;
@@ -1991,39 +2155,16 @@ void MainWindow::handle_click(ControlId id) {
             config_dirty = true;
             break;
         case ControlId::BtnStepRamMinus:
-            config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, -5, 50, 95);
-            update_tray_if_changed();
-            config_dirty = true;
-            break;
         case ControlId::BtnStepRamPlus:
-            config_.auto_ram_percent_threshold = step_clamp_u32(config_.auto_ram_percent_threshold, 5, 50, 95);
-            update_tray_if_changed();
-            config_dirty = true;
-            break;
         case ControlId::BtnStepStandbyMinus:
-            config_.auto_standby_mb_threshold = step_clamp_u32(config_.auto_standby_mb_threshold, -512, 512, 32768);
-            config_dirty = true;
-            break;
         case ControlId::BtnStepStandbyPlus:
-            config_.auto_standby_mb_threshold = step_clamp_u32(config_.auto_standby_mb_threshold, 512, 512, 32768);
-            config_dirty = true;
-            break;
         case ControlId::BtnStepFreeMinus:
-            config_.auto_free_mb_floor = step_clamp_u32(config_.auto_free_mb_floor, -256, 256, 16384);
-            config_dirty = true;
-            break;
         case ControlId::BtnStepFreePlus:
-            config_.auto_free_mb_floor = step_clamp_u32(config_.auto_free_mb_floor, 256, 256, 16384);
-            config_dirty = true;
-            break;
         case ControlId::BtnStepCooldownMinus:
-            config_.auto_cooldown_seconds = step_clamp_u32(config_.auto_cooldown_seconds, -15, 15, 1800);
-            config_dirty = true;
-            break;
         case ControlId::BtnStepCooldownPlus:
-            config_.auto_cooldown_seconds = step_clamp_u32(config_.auto_cooldown_seconds, 15, 15, 1800);
-            config_dirty = true;
-            break;
+            apply_stepper_click(id);
+            save_config(ini_path_, config_);
+            return;
         case ControlId::ChkAutoSafeOnly:
             config_.auto_clean_safe_only = !config_.auto_clean_safe_only;
             config_dirty = true;
@@ -2432,6 +2573,46 @@ void MainWindow::paint(HDC hdc) {
             }
         }
 
+        if (tooltip_visible_ && !tooltip_text_.empty()) {
+            const RECT* anchor = nullptr;
+            for (const auto& item : items_) {
+                if (item.id == tooltip_id_) {
+                    anchor = &item.rect;
+                    break;
+                }
+            }
+            if (anchor) {
+                const float tip_px = pt_px(7.8f);
+                const float tw = measure_text_width(tooltip_text_, tip_px, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                const float pad_x = rf(sx(8));
+                const float pill_w = tw + pad_x * 2.0f;
+                const float pill_h = rf(sx(22));
+                const float cx = (rf(anchor->left) + rf(anchor->right)) * 0.5f;
+                const float min_x = rf(sx(10));
+                const float max_x = std::max(min_x, rf(w - sx(10)) - pill_w);
+                const float tx = std::clamp(cx - pill_w * 0.5f, min_x, max_x);
+                const float ty = rf(anchor->bottom + sx(6));
+                const D2D1_RECT_F tip_rc = D2D1::RectF(tx, ty, tx + pill_w, ty + pill_h);
+                fill_box(
+                    dc_rt_.Get(),
+                    tip_rc,
+                    rf(sx(6)),
+                    rgba(14, 19, 29, 0.96f),
+                    config_.snow_theme ? rgba(132, 196, 232, 0.34f) : rgba(255, 255, 255, 0.16f),
+                    1.0f
+                );
+                draw_text(
+                    dc_rt_.Get(),
+                    tooltip_text_,
+                    tip_px,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    tip_rc,
+                    col_text,
+                    DWRITE_TEXT_ALIGNMENT_CENTER
+                );
+            }
+        }
+
         const HRESULT end_hr = dc_rt_->EndDraw();
         if (end_hr == D2DERR_RECREATE_TARGET) {
             reset_device_resources();
@@ -2500,7 +2681,7 @@ void MainWindow::paint_dashboard(ID2D1RenderTarget* rt, int w) {
     const D2D1_COLOR_F col_muted = rgba(128, 138, 156, 1.0f);
     const D2D1_COLOR_F col_track = rgba(34, 40, 52, 0.92f);
     const D2D1_COLOR_F col_active = accent_color_;
-    const D2D1_COLOR_F col_modified = rgba(235, 178, 72, 1.0f);
+    const D2D1_COLOR_F col_modified = rgba(166, 136, 238, 1.0f);
     const D2D1_COLOR_F col_standby = rgba(104, 118, 148, 0.92f);
 
     const D2D1_COLOR_F state_accent = (anim_state_col_.a > 0.0f) ? anim_state_col_ : col_active;
@@ -2847,10 +3028,10 @@ void MainWindow::paint_about(ID2D1RenderTarget* rt, int w) {
     );
 
     static constexpr std::wstring_view body =
-        L"• Live Kernel Telemetry: Reads Windows memory page lists directly from ntdll.dll with minimal overhead.\n\n"
-        L"• Safe Clean: Purges the Standby Page List and combines duplicate physical pages without evicting active app working sets.\n\n"
-        L"• Deep Clean: Trims process working sets in parallel (skipping protected processes), flushes modified pages, and clears system caches.\n\n"
-        L"• Built With: Native C++20, Win32, Direct2D, DirectWrite, Windows 11 Dark Mica, and SHA-256 verified auto-updates.";
+        L"• Live Telemetry: Reads ntdll.dll page lists directly with zero-churn process scanning.\n\n"
+        L"• Safe & Deep Clean: Async standby/combine cleanup or parallel working-set trimming with foreground protection.\n\n"
+        L"• Smart Automation: Auto-clean thresholds, fullscreen pause, dynamic tray % icon, and optional Snow Theme.\n\n"
+        L"• Built With: C++20, Win32, Direct2D/DirectWrite, Windows 11 Dark Mica, atomic INI config, and SHA-256 updates.";
 
     draw_text(
         rt,
@@ -2890,6 +3071,11 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 }
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == msg_show_window_ && msg_show_window_ != 0) {
+        show_from_tray();
+        return 0;
+    }
+
     if (msg == msg_taskbar_created_ && msg_taskbar_created_ != 0) {
         const std::wstring tip = make_tray_tooltip();
         last_tray_pct_ = snap_.memory_load_percent;
@@ -2920,6 +3106,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             }
             dpi_ = GetDpiForWindow(hwnd_);
             msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
+            msg_show_window_ = RegisterWindowMessageW(kShowWindowMsgName);
+            if (msg_show_window_ != 0) {
+                ChangeWindowMessageFilterEx(hwnd_, msg_show_window_, MSGFLT_ALLOW, nullptr);
+            }
             apply_dark_mica_chrome();
             fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
             snap_ = engine_.query_snapshot();
@@ -2940,7 +3130,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 status_is_alert_ = true;
                 status_line_ = L"Shortcut in use (change in Settings).";
             }
-            SetTimer(hwnd_, kTimerRefreshId, 1000, nullptr);
+            update_refresh_timer(false, true);
             if (config_.auto_check_updates) {
                 start_update_check(true);
             }
@@ -2952,6 +3142,26 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 refresh_telemetry();
             } else if (wparam == kTimerAnimId) {
                 step_animations();
+            } else if (wparam == kTimerRepeatId) {
+                if (is_stepper_id(pressed_id_)) {
+                    if (!stepper_repeat_fast_) {
+                        stepper_repeat_fast_ = true;
+                        SetTimer(hwnd_, kTimerRepeatId, kRepeatFastMs, nullptr);
+                    }
+                    apply_stepper_click(pressed_id_);
+                    stepper_config_dirty_ = true;
+                } else {
+                    stop_stepper_repeat(true);
+                }
+            } else if (wparam == kTimerTooltipId) {
+                stop_tooltip_timer();
+                if (is_ui_active() && hovered_id_ == tooltip_id_ && pressed_id_ == ControlId::None) {
+                    tooltip_text_ = tooltip_for_control(tooltip_id_);
+                    if (!tooltip_text_.empty()) {
+                        tooltip_visible_ = true;
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                }
             }
             return 0;
 
@@ -3039,6 +3249,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             const ControlId hit = is_control_enabled(raw_hit) ? raw_hit : ControlId::None;
             if (hit != hovered_id_) {
                 hovered_id_ = hit;
+                stop_tooltip_timer();
+                tooltip_visible_ = false;
+                tooltip_id_ = hit;
+                tooltip_text_ = {};
+                if (pressed_id_ == ControlId::None && !tooltip_for_control(hit).empty()) {
+                    SetTimer(hwnd_, kTimerTooltipId, kTooltipDelayMs, nullptr);
+                    tooltip_timer_active_ = true;
+                }
                 ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -3047,24 +3265,41 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_MOUSELEAVE:
             mouse_tracked_ = false;
-            if (hovered_id_ != ControlId::None) {
+            stop_tooltip_timer();
+            if (hovered_id_ != ControlId::None || tooltip_visible_) {
                 hovered_id_ = ControlId::None;
+                tooltip_visible_ = false;
+                tooltip_id_ = ControlId::None;
+                tooltip_text_ = {};
                 ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_LBUTTONDOWN: {
+            stop_tooltip_timer();
+            if (tooltip_visible_) {
+                tooltip_visible_ = false;
+                tooltip_text_ = {};
+            }
             const POINT pt{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
             const ControlId hit = hit_test(pt);
             if (hit == ControlId::None) {
                 if (GetCapture() == hwnd_) {
                     ReleaseCapture();
                 }
+                InvalidateRect(hwnd_, nullptr, FALSE);
                 SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             } else if (is_control_enabled(hit)) {
                 pressed_id_ = hit;
                 SetCapture(hwnd_);
+                if (is_stepper_id(hit)) {
+                    apply_stepper_click(hit);
+                    stepper_config_dirty_ = true;
+                    stepper_repeat_active_ = true;
+                    stepper_repeat_fast_ = false;
+                    SetTimer(hwnd_, kTimerRepeatId, kRepeatInitialMs, nullptr);
+                }
                 ensure_anim_timer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -3076,15 +3311,19 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             const ControlId raw_hit = hit_test(pt);
             const ControlId hit = is_control_enabled(raw_hit) ? raw_hit : ControlId::None;
             const ControlId pressed = pressed_id_;
+            const bool was_stepper = is_stepper_id(pressed);
             pressed_id_ = ControlId::None;
             hovered_id_ = hit;
+            if (was_stepper) {
+                stop_stepper_repeat(true);
+            }
             if (GetCapture() == hwnd_) {
                 ReleaseCapture();
             }
             if (pressed != ControlId::None || hit != ControlId::None) {
                 ensure_anim_timer();
             }
-            if (hit != ControlId::None && hit == pressed) {
+            if (!was_stepper && hit != ControlId::None && hit == pressed) {
                 handle_click(hit);
             } else if (pressed != ControlId::None) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -3093,6 +3332,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case WM_CAPTURECHANGED:
+            stop_stepper_repeat(true);
             if (pressed_id_ != ControlId::None) {
                 pressed_id_ = ControlId::None;
                 ensure_anim_timer();
@@ -3142,10 +3382,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 was_minimized_ = true;
                 clear_pointer_state();
                 stop_anim_timer();
+                update_refresh_timer(true);
+                if (!clean_busy_) {
+                    set_eco_qos(true);
+                }
             } else {
                 const bool restored_from_min = was_minimized_;
                 was_minimized_ = false;
                 if (restored_from_min) {
+                    set_eco_qos(false);
+                    update_refresh_timer(false);
                     fullscreen_active_ = config_.snow_theme && MemoryEngine::is_fullscreen_app_active();
                     snap_ = engine_.query_snapshot();
                     update_tray_if_changed();
@@ -3173,7 +3419,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             window_focused_ = (LOWORD(wparam) != WA_INACTIVE);
             if (!window_focused_) {
                 const bool had_state =
-                    (hovered_id_ != ControlId::None || pressed_id_ != ControlId::None || capturing_hotkey_);
+                    (hovered_id_ != ControlId::None || pressed_id_ != ControlId::None || capturing_hotkey_ || tooltip_visible_);
+                stop_tooltip_timer();
+                stop_stepper_repeat(true);
+                tooltip_visible_ = false;
+                tooltip_id_ = ControlId::None;
+                tooltip_text_ = {};
                 hovered_id_ = ControlId::None;
                 pressed_id_ = ControlId::None;
                 mouse_tracked_ = false;
@@ -3198,8 +3449,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
-            const int new_w = suggested->right - suggested->left;
-            const int new_h = suggested->bottom - suggested->top;
+            const int new_w = sx(kLogicalWidth);
+            const int new_h = sx(kLogicalHeight);
             SetWindowPos(
                 hwnd_,
                 nullptr,
@@ -3209,6 +3460,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
                 new_h,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
+            clamp_window_to_monitor();
             text_formats_.clear();
             text_width_cache_.clear();
             bg_grad_.Reset();
@@ -3315,6 +3567,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             } else {
                 refresh_cached_strings();
                 rebuild_layout();
+                set_eco_qos(true);
+                trim_self_working_set();
             }
             return 0;
         }
@@ -3397,6 +3651,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam) {
             drain_posted_payloads<CleanDonePayload>(hwnd_, kMsgCleanDone);
 
             KillTimer(hwnd_, kTimerRefreshId);
+            stop_stepper_repeat(true);
+            stop_tooltip_timer();
             stop_anim_timer();
             UnregisterHotKey(hwnd_, kHotkeyId);
             tray_.destroy();

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cwctype>
 #include <format>
 #include <thread>
@@ -74,6 +75,130 @@ void enumerate_pids_into(std::vector<DWORD>& pids) {
     }
     pids.resize(last_count);
 }
+
+#ifdef _WIN64
+struct NtUnicodeString {
+    USHORT length = 0;
+    USHORT maximum_length = 0;
+    ULONG reserved = 0;
+    PWSTR buffer = nullptr;
+};
+
+struct NtSystemProcessInfo {
+    ULONG next_entry_offset;
+    ULONG number_of_threads;
+    LARGE_INTEGER working_set_private_size;
+    ULONG hard_fault_count;
+    ULONG number_of_threads_high_watermark;
+    ULONGLONG cycle_time;
+    LARGE_INTEGER create_time;
+    LARGE_INTEGER user_time;
+    LARGE_INTEGER kernel_time;
+    NtUnicodeString image_name;
+    LONG base_priority;
+    ULONG pad_base_priority;
+    HANDLE unique_process_id;
+    HANDLE inherited_from_unique_process_id;
+    ULONG handle_count;
+    ULONG session_id;
+    ULONG_PTR unique_process_key;
+    SIZE_T peak_virtual_size;
+    SIZE_T virtual_size;
+    ULONG page_fault_count;
+    ULONG pad_page_fault;
+    SIZE_T peak_working_set_size;
+    SIZE_T working_set_size;
+    SIZE_T quota_peak_paged_pool_usage;
+    SIZE_T quota_paged_pool_usage;
+    SIZE_T quota_peak_non_paged_pool_usage;
+    SIZE_T quota_non_paged_pool_usage;
+    SIZE_T pagefile_usage;
+    SIZE_T peak_pagefile_usage;
+    SIZE_T private_page_count;
+    LARGE_INTEGER read_operation_count;
+    LARGE_INTEGER write_operation_count;
+    LARGE_INTEGER other_operation_count;
+    LARGE_INTEGER read_transfer_count;
+    LARGE_INTEGER write_transfer_count;
+    LARGE_INTEGER other_transfer_count;
+};
+
+static_assert(sizeof(NtUnicodeString) == 16);
+static_assert(offsetof(NtSystemProcessInfo, next_entry_offset) == 0x00);
+static_assert(offsetof(NtSystemProcessInfo, image_name) == 0x38);
+static_assert(offsetof(NtSystemProcessInfo, unique_process_id) == 0x50);
+static_assert(offsetof(NtSystemProcessInfo, working_set_size) == 0x90);
+static_assert(sizeof(NtSystemProcessInfo) == 0x100);
+
+constexpr nt::NtStatus kStatusInfoLengthMismatch = static_cast<nt::NtStatus>(0xC0000004L);
+constexpr nt::SystemInformationClass kSysProcessInfoClass = static_cast<nt::SystemInformationClass>(5);
+
+template <typename QueryFn>
+bool query_system_process_buffer(QueryFn query_sys_info, std::vector<uint8_t>& buf, ULONG& bytes_out) {
+    bytes_out = 0;
+    if (!query_sys_info) {
+        return false;
+    }
+    if (buf.size() < 512u * 1024u) {
+        buf.resize(512u * 1024u);
+    }
+    constexpr size_t kMaxBuf = 64u * 1024u * 1024u;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        ULONG ret_len = 0;
+        const auto st = query_sys_info(
+            kSysProcessInfoClass,
+            buf.data(),
+            static_cast<ULONG>(buf.size()),
+            &ret_len
+        );
+        if (nt::nt_success(st)) {
+            bytes_out = (ret_len > 0 && ret_len <= buf.size())
+                ? ret_len
+                : static_cast<ULONG>(buf.size());
+            return bytes_out >= sizeof(NtSystemProcessInfo);
+        }
+        if (st != kStatusInfoLengthMismatch) {
+            return false;
+        }
+        size_t next_size = buf.size() * 2u;
+        if (ret_len > buf.size()) {
+            const size_t hinted = static_cast<size_t>(ret_len) + 65536u;
+            if (hinted > next_size) {
+                next_size = hinted;
+            }
+        }
+        if (next_size > kMaxBuf) {
+            return false;
+        }
+        buf.resize(next_size);
+    }
+    return false;
+}
+
+std::wstring_view extract_entry_basename(
+    const NtSystemProcessInfo* entry,
+    const uint8_t* buf_begin,
+    const uint8_t* buf_end
+) noexcept {
+    if (!entry || !entry->image_name.buffer || entry->image_name.length == 0) {
+        return {};
+    }
+    if ((entry->image_name.length % sizeof(wchar_t)) != 0) {
+        return {};
+    }
+    const auto* name_begin = reinterpret_cast<const uint8_t*>(entry->image_name.buffer);
+    const size_t byte_len = entry->image_name.length;
+    if (name_begin < buf_begin || name_begin > buf_end || byte_len > static_cast<size_t>(buf_end - name_begin)) {
+        return {};
+    }
+    std::wstring_view sv(entry->image_name.buffer, byte_len / sizeof(wchar_t));
+    const size_t sep = sv.find_last_of(L"\\/");
+    if (sep != std::wstring_view::npos && sep + 1 < sv.size()) {
+        sv.remove_prefix(sep + 1);
+    }
+    return sv;
+}
+#endif
 
 std::wstring query_process_basename(HANDLE proc) {
     wchar_t path_buf[MAX_PATH * 2]{};
@@ -293,14 +418,59 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
         } else {
             ws_filtered = true;
             const DWORD self_pid = GetCurrentProcessId();
+            size_t pre_skipped = 0;
+            bool prefiltered = false;
             thread_local std::vector<DWORD> pids;
-            enumerate_pids_into(pids);
-            const size_t total_pids = pids.size();
+            pids.clear();
 
+#ifdef _WIN64
+            {
+                thread_local std::vector<uint8_t> proc_buf;
+                ULONG used_bytes = 0;
+                if (query_system_process_buffer(api_.query_sys_info, proc_buf, used_bytes)) {
+                    prefiltered = true;
+                    const uint8_t* const buf_begin = proc_buf.data();
+                    const uint8_t* const buf_end = buf_begin + used_bytes;
+                    std::wstring lower_name;
+                    lower_name.reserve(64);
+
+                    size_t offset = 0;
+                    while (offset + sizeof(NtSystemProcessInfo) <= used_bytes) {
+                        const auto* entry = reinterpret_cast<const NtSystemProcessInfo*>(buf_begin + offset);
+                        const DWORD pid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(entry->unique_process_id));
+                        if (pid != 0 && pid != 4 && pid != self_pid) {
+                            const std::wstring_view base = extract_entry_basename(entry, buf_begin, buf_end);
+                            if (!base.empty()) {
+                                lower_name.clear();
+                                for (wchar_t ch : base) {
+                                    lower_name.push_back(static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch))));
+                                }
+                                if (excluded.contains(lower_name)) {
+                                    ++pre_skipped;
+                                } else {
+                                    pids.push_back(pid);
+                                }
+                            }
+                        }
+                        if (entry->next_entry_offset == 0 ||
+                            entry->next_entry_offset < sizeof(NtSystemProcessInfo) ||
+                            entry->next_entry_offset > used_bytes - offset) {
+                            break;
+                        }
+                        offset += entry->next_entry_offset;
+                    }
+                }
+            }
+#endif
+            if (!prefiltered) {
+                enumerate_pids_into(pids);
+            }
+
+            const size_t total_pids = pids.size();
             constexpr size_t kChunkSize = 8;
             std::atomic<size_t> next_idx{0};
             std::atomic<size_t> trimmed{0};
-            std::atomic<size_t> skipped{0};
+            std::atomic<size_t> skipped{pre_skipped};
 
             auto trim_worker = [&]() {
                 wchar_t path_buf[MAX_PATH * 2]{};
@@ -318,6 +488,13 @@ CleanReport MemoryEngine::run_clean(const CleanOptions& options) const {
                     for (size_t idx = start; idx < end; ++idx) {
                         const DWORD pid = pids[idx];
                         if (pid == 0 || pid == 4 || pid == self_pid) {
+                            continue;
+                        }
+                        if (prefiltered) {
+                            UniqueHandle proc(OpenProcess(PROCESS_SET_QUOTA, FALSE, pid));
+                            if (proc && EmptyWorkingSet(proc.get())) {
+                                ++local_trimmed;
+                            }
                             continue;
                         }
                         UniqueHandle proc(
@@ -444,6 +621,69 @@ std::vector<ProcessMemoryEntry> MemoryEngine::query_top_processes(size_t max_cou
     }
 
     const DWORD self_pid = GetCurrentProcessId();
+
+#ifdef _WIN64
+    {
+        struct FastCandidate {
+            DWORD pid = 0;
+            uint64_t working_set_bytes = 0;
+            std::wstring_view name;
+        };
+
+        thread_local std::vector<uint8_t> proc_buf;
+        ULONG used_bytes = 0;
+        if (query_system_process_buffer(api_.query_sys_info, proc_buf, used_bytes)) {
+            const uint8_t* const buf_begin = proc_buf.data();
+            const uint8_t* const buf_end = buf_begin + used_bytes;
+            const size_t top_cap = std::min<size_t>(max_count, 16);
+            std::array<FastCandidate, 16> top{};
+            size_t top_count = 0;
+
+            size_t offset = 0;
+            while (offset + sizeof(NtSystemProcessInfo) <= used_bytes) {
+                const auto* entry = reinterpret_cast<const NtSystemProcessInfo*>(buf_begin + offset);
+                const DWORD pid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(entry->unique_process_id));
+                const uint64_t ws = static_cast<uint64_t>(entry->working_set_size);
+                if (pid != 0 && pid != 4 && pid != self_pid && ws > 0) {
+                    if (top_count < top_cap || ws > top[top_count - 1].working_set_bytes) {
+                        const std::wstring_view base = extract_entry_basename(entry, buf_begin, buf_end);
+                        if (!base.empty()) {
+                            size_t pos = top_count;
+                            if (pos < top_cap) {
+                                ++top_count;
+                            } else {
+                                pos = top_cap - 1;
+                            }
+                            while (pos > 0 && ws > top[pos - 1].working_set_bytes) {
+                                top[pos] = top[pos - 1];
+                                --pos;
+                            }
+                            top[pos] = FastCandidate{pid, ws, base};
+                        }
+                    }
+                }
+                if (entry->next_entry_offset == 0 ||
+                    entry->next_entry_offset < sizeof(NtSystemProcessInfo) ||
+                    entry->next_entry_offset > used_bytes - offset) {
+                    break;
+                }
+                offset += entry->next_entry_offset;
+            }
+
+            std::vector<ProcessMemoryEntry> entries;
+            entries.reserve(top_count);
+            for (size_t i = 0; i < top_count; ++i) {
+                entries.push_back(ProcessMemoryEntry{
+                    top[i].pid,
+                    std::wstring(top[i].name),
+                    top[i].working_set_bytes
+                });
+            }
+            return entries;
+        }
+    }
+#endif
+
     thread_local std::vector<DWORD> pids;
     enumerate_pids_into(pids);
 

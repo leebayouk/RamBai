@@ -151,7 +151,11 @@ std::wstring join_csv_list(const std::vector<std::wstring>& items) {
         if (i > 0) {
             out += L",";
         }
-        out += items[i];
+        for (wchar_t ch : items[i]) {
+            if (ch != L'\r' && ch != L'\n') {
+                out.push_back(ch);
+            }
+        }
     }
     return out;
 }

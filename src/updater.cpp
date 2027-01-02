@@ -227,7 +227,8 @@ std::optional<std::string> find_asset_url(std::string_view json, std::string_vie
             pos = end_pos;
             const std::string low = ascii_lower(url);
             const std::string suffix = "/" + std::string(asset_name_lower);
-            if (low.size() >= suffix.size() &&
+            if (low.starts_with("https://") &&
+                low.size() >= suffix.size() &&
                 low.compare(low.size() - suffix.size(), suffix.size(), suffix) == 0) {
                 return url;
             }
@@ -281,6 +282,25 @@ bool http_get_bytes(
 
     WinHttpSetTimeouts(session.get(), 8000, 8000, 10000, 25000);
 
+    DWORD secure_protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    secure_protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    if (!WinHttpSetOption(
+            session.get(),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            &secure_protocols,
+            sizeof(secure_protocols)
+        )) {
+        DWORD tls12_only = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(
+            session.get(),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            &tls12_only,
+            sizeof(tls12_only)
+        );
+    }
+
     UniqueWinHttp connect(WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0));
     if (!connect) {
         out_error = L"Connection failed";
@@ -310,6 +330,10 @@ bool http_get_bytes(
     );
 
     if (github_api_headers) {
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(request.get(), WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+#endif
         WinHttpAddRequestHeaders(
             request.get(),
             L"Accept: application/vnd.github+json\r\n",

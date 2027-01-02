@@ -23,14 +23,14 @@ RamBai is a compact, portable Windows utility that reads kernel memory page list
 
 ## Key Features
 
-* **Live Kernel Telemetry** — Displays real-time physical memory load, Active / Modified / Standby / Free breakdowns, and top memory-consuming processes using a zero-churn `thread_local` scan buffer.
-* **Safe Clean (Game-Friendly)** — Purges the Standby Page List (optionally low-priority only) and combines duplicate physical pages without evicting active application working sets.
-* **Deep Clean (Parallel & Async)** — Trims process working sets in chunked parallel worker threads (respecting excluded apps and optional foreground app protection), flushes modified pages, and clears system file and registry caches without freezing the UI.
-* **Per-Process Trimming** — Trim any of the top 3 processes directly from the dashboard. Hovering or pressing a `Trim` button locks the list so rows do not shift under your cursor.
-* **Smart Auto-Clean** — Trigger automatic Safe or Deep cleans when RAM load crosses a percentage threshold or when high standby memory starves free RAM, with configurable cooldown and automatic pause during fullscreen games or apps.
-* **Dynamic System Tray Badge** — Renders live RAM percentage with color-coded load states (green, amber, red) on cached Direct2D/GDI surfaces scaled for your monitor DPI.
-* **Minimalist Split-Header UI & Snow Theme** — Compact `480 × 560` borderless window with rounded corners, Windows accent sync, cached zero-allocation text rendering, and a toggleable falling Snow Theme (default on, drops to 15 FPS when unfocused, and pauses when hidden, minimized, or in fullscreen).
-* **Hardened Auto-Updater & Atomic Config** — HTTPS-only WinHTTP checks against GitHub Releases with PE header checks, `SHA256SUMS.txt` verification, lock-retry swaps with rollback protection, and atomic UTF-16 LE `RamBai.ini` writes.
+* **Live Kernel Telemetry** - Displays real-time physical memory load, Active / Modified (violet) / Standby / Free breakdowns, and top memory-consuming processes via a single `NtQuerySystemInformation(SystemProcessInformation)` syscall with `EnumProcesses` fallback.
+* **Safe Clean (Game-Friendly)** - Purges the Standby Page List (optionally low-priority only) and combines duplicate physical pages without evicting active application working sets.
+* **Deep Clean (Parallel & Async)** - Trims process working sets in chunked parallel worker threads (respecting excluded apps and optional foreground app protection), flushes modified pages, and clears system file and registry caches without freezing the UI.
+* **Per-Process Trimming** - Trim any of the top 3 processes directly from the dashboard. Hovering or pressing a `Trim` button locks the list so rows do not shift under your cursor.
+* **Smart Auto-Clean** - Trigger automatic Safe or Deep cleans when RAM load crosses a percentage threshold or when high standby memory starves free RAM, with configurable cooldown and automatic pause during fullscreen games or apps.
+* **Dynamic System Tray Badge** - Renders live RAM percentage with color-coded load states (green, amber, red) on cached Direct2D/GDI surfaces scaled for your monitor DPI.
+* **Minimalist Split-Header UI & Snow Theme** - Compact `480 x 560` borderless window with exact DPI scaling, delayed icon tooltips, press-and-hold threshold steppers, EcoQoS + 2s coalesced tray hibernation (releases D2D/backbuffer surfaces when hidden), Windows accent sync, and an optional falling Snow Theme.
+* **Hardened Auto-Updater & Atomic Config** - HTTPS-only TLS 1.2/1.3 WinHTTP checks (with compressed API responses) against GitHub Releases, PE header and `SHA256SUMS.txt` verification, lock-retry swaps with rollback protection, and atomic UTF-16 LE `RamBai.ini` writes.
 
 ## Keyboard Shortcuts & Tray Controls
 

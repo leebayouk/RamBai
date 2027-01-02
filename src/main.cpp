@@ -130,8 +130,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     if (is_duplicate_instance()) {
         if (HWND existing = FindWindowW(L"RamBaiMainWindowClass", nullptr)) {
-            ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
-            SetForegroundWindow(existing);
+            DWORD existing_pid = 0;
+            GetWindowThreadProcessId(existing, &existing_pid);
+            if (existing_pid != 0) {
+                AllowSetForegroundWindow(existing_pid);
+            }
+            const UINT msg_show = RegisterWindowMessageW(rambai::kShowWindowMsgName);
+            if (msg_show == 0 || !PostMessageW(existing, msg_show, 0, 0)) {
+                ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(existing);
+            }
         }
         return 0;
     }

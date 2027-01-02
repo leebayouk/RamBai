@@ -53,7 +53,7 @@ public:
 private:
     bool ensure_render_surface(int dim);
     void release_render_surface() noexcept;
-    HICON render_percent_icon(uint32_t percent, uint32_t critical_threshold);
+    HICON render_percent_icon(uint32_t percent, uint32_t critical_threshold, bool* ok_out = nullptr);
     [[nodiscard]] int query_icon_dim() const noexcept;
 
     HWND owner_ = nullptr;

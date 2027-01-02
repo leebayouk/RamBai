@@ -14,12 +14,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "leebayouk\0"
-            VALUE "FileDescription",  "RamBai\0"
+            VALUE "FileDescription",  "RamBai - Lightweight Native Windows Memory Cleaner\0"
             VALUE "FileVersion",      "@PROJECT_VERSION@\0"
             VALUE "InternalName",     "RamBai.exe\0"
             VALUE "OriginalFilename", "RamBai.exe\0"
             VALUE "ProductName",      "RamBai\0"
             VALUE "ProductVersion",   "@PROJECT_VERSION@\0"
+            VALUE "Comments",         "Native C++20 Windows memory cleaner with live kernel telemetry, smart auto-clean, and optional Snow Theme.\0"
         END
     END
     BLOCK "VarFileInfo"

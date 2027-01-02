@@ -223,63 +223,89 @@ bool TrayIcon::ensure_render_surface(int dim) {
     return true;
 }
 
-HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshold) {
+HICON TrayIcon::render_percent_icon(uint32_t percent, uint32_t critical_threshold, bool* ok_out) {
+    if (ok_out) {
+        *ok_out = false;
+    }
     const int dim = query_icon_dim();
-    if (!ensure_render_surface(dim)) {
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!ensure_render_surface(dim)) {
+            return make_fallback_icon();
+        }
+
+        std::memset(color_bits_, 0, static_cast<size_t>(dim) * static_cast<size_t>(dim) * 4u);
+        HGDIOBJ old_bmp = SelectObject(mem_dc_, color_bmp_);
+        bool drew_ok = false;
+        bool need_recreate = false;
+
+        const RECT bind_rc{0, 0, dim, dim};
+        if (SUCCEEDED(rt_->BindDC(mem_dc_, &bind_rc))) {
+            rt_->BeginDraw();
+            rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+            const uint32_t crit = std::clamp<uint32_t>(critical_threshold, 50, 99);
+            const uint32_t warn = (crit > 15) ? (crit - 15) : 35;
+
+            ID2D1LinearGradientBrush* bg = grad_ok_.Get();
+            if (percent >= crit) {
+                bg = grad_crit_.Get();
+            } else if (percent >= warn) {
+                bg = grad_warn_.Get();
+            }
+
+            const float fdim = static_cast<float>(dim);
+            const float r = fdim * 0.22f;
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, fdim, fdim), r, r), bg);
+
+            const uint32_t clamped = std::min<uint32_t>(percent, 99);
+            wchar_t digits[3]{};
+            UINT32 digit_len = 0;
+            if (clamped >= 10) {
+                digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped / 10));
+            }
+            digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped % 10));
+            IDWriteTextFormat* fmt = (digit_len == 1) ? fmt_single_.Get() : fmt_double_.Get();
+
+            const D2D1_RECT_F shadow_rc = D2D1::RectF(-2.0f, 0.0f, fdim + 2.0f, fdim + 2.0f);
+            const D2D1_RECT_F text_rc = D2D1::RectF(-2.0f, -1.0f, fdim + 2.0f, fdim + 1.0f);
+            rt_->DrawTextW(digits, digit_len, fmt, shadow_rc, shadow_brush_.Get());
+            rt_->DrawTextW(digits, digit_len, fmt, text_rc, text_brush_.Get());
+
+            const HRESULT end_hr = rt_->EndDraw();
+            if (end_hr == D2DERR_RECREATE_TARGET) {
+                need_recreate = true;
+            } else if (SUCCEEDED(end_hr)) {
+                drew_ok = true;
+            }
+        } else {
+            need_recreate = true;
+        }
+
+        SelectObject(mem_dc_, old_bmp);
+
+        if (need_recreate) {
+            release_render_surface();
+            continue;
+        }
+        if (!drew_ok) {
+            return make_fallback_icon();
+        }
+
+        ICONINFO ii{};
+        ii.fIcon = TRUE;
+        ii.hbmColor = color_bmp_;
+        ii.hbmMask = mask_bmp_;
+        if (HICON icon = CreateIconIndirect(&ii)) {
+            if (ok_out) {
+                *ok_out = true;
+            }
+            return icon;
+        }
         return make_fallback_icon();
     }
 
-    std::memset(color_bits_, 0, static_cast<size_t>(dim) * static_cast<size_t>(dim) * 4u);
-    HGDIOBJ old_bmp = SelectObject(mem_dc_, color_bmp_);
-
-    const RECT bind_rc{0, 0, dim, dim};
-    if (SUCCEEDED(rt_->BindDC(mem_dc_, &bind_rc))) {
-        rt_->BeginDraw();
-        rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-        const uint32_t crit = std::clamp<uint32_t>(critical_threshold, 50, 99);
-        const uint32_t warn = (crit > 15) ? (crit - 15) : 35;
-
-        ID2D1LinearGradientBrush* bg = grad_ok_.Get();
-        if (percent >= crit) {
-            bg = grad_crit_.Get();
-        } else if (percent >= warn) {
-            bg = grad_warn_.Get();
-        }
-
-        const float fdim = static_cast<float>(dim);
-        const float r = fdim * 0.22f;
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, fdim, fdim), r, r), bg);
-
-        const uint32_t clamped = std::min<uint32_t>(percent, 99);
-        wchar_t digits[3]{};
-        UINT32 digit_len = 0;
-        if (clamped >= 10) {
-            digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped / 10));
-        }
-        digits[digit_len++] = static_cast<wchar_t>(L'0' + (clamped % 10));
-        IDWriteTextFormat* fmt = (digit_len == 1) ? fmt_single_.Get() : fmt_double_.Get();
-
-        const D2D1_RECT_F shadow_rc = D2D1::RectF(-2.0f, 0.0f, fdim + 2.0f, fdim + 2.0f);
-        const D2D1_RECT_F text_rc = D2D1::RectF(-2.0f, -1.0f, fdim + 2.0f, fdim + 1.0f);
-        rt_->DrawTextW(digits, digit_len, fmt, shadow_rc, shadow_brush_.Get());
-        rt_->DrawTextW(digits, digit_len, fmt, text_rc, text_brush_.Get());
-
-        if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
-            SelectObject(mem_dc_, old_bmp);
-            release_render_surface();
-            return make_fallback_icon();
-        }
-    }
-
-    SelectObject(mem_dc_, old_bmp);
-
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmColor = color_bmp_;
-    ii.hbmMask = mask_bmp_;
-    HICON icon = CreateIconIndirect(&ii);
-    return icon ? icon : make_fallback_icon();
+    return make_fallback_icon();
 }
 
 bool TrayIcon::create(
@@ -302,14 +328,17 @@ bool TrayIcon::create(
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kMsgTrayIcon;
 
-    current_icon_.reset(render_percent_icon(initial_percent, critical_threshold));
+    bool rendered_ok = false;
+    current_icon_.reset(render_percent_icon(initial_percent, critical_threshold, &rendered_ok));
     nid_.hIcon = current_icon_.get();
     wcsncpy_s(nid_.szTip, tooltip.c_str(), _TRUNCATE);
 
     added_ = (Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE);
-    if (added_) {
+    if (added_ && rendered_ok) {
         last_percent_ = initial_percent;
         last_threshold_ = critical_threshold;
+    } else if (added_) {
+        last_percent_ = 999;
     }
     return added_;
 }
@@ -335,11 +364,16 @@ void TrayIcon::update(uint32_t percent, uint32_t critical_threshold, const std::
     wcsncpy_s(nid_.szTip, tooltip.c_str(), _TRUNCATE);
 
     if (percent != last_percent_ || critical_threshold != last_threshold_) {
-        current_icon_.reset(render_percent_icon(percent, critical_threshold));
+        bool rendered_ok = false;
+        current_icon_.reset(render_percent_icon(percent, critical_threshold, &rendered_ok));
         nid_.hIcon = current_icon_.get();
         nid_.uFlags |= NIF_ICON;
-        last_percent_ = percent;
-        last_threshold_ = critical_threshold;
+        if (rendered_ok) {
+            last_percent_ = percent;
+            last_threshold_ = critical_threshold;
+        } else {
+            last_percent_ = 999;
+        }
     }
 
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
